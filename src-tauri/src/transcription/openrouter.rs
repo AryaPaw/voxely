@@ -188,6 +188,7 @@ pub struct TranscriptionSuccess {
     pub text: String,
     pub usage_json: Option<String>,
     pub cost: Option<f64>,
+    pub estimated_openai_cost_usd: Option<f64>,
     pub generation_id: Option<String>,
     pub latency_ms: u128,
     pub attempt: u32,
@@ -214,6 +215,7 @@ pub enum SttProgress {
         latency_ms: u128,
         category: Option<String>,
         cost_usd: Option<f64>,
+        estimated_openai_cost_usd: Option<f64>,
     },
 }
 
@@ -221,6 +223,7 @@ fn successful_http_attempt_progress(
     attempt: u32,
     latency_ms: u128,
     cost_usd: Option<f64>,
+    estimated_openai_cost_usd: Option<f64>,
     cancelled_after_response: bool,
 ) -> SttProgress {
     SttProgress::Finished {
@@ -234,6 +237,7 @@ fn successful_http_attempt_progress(
         latency_ms,
         category: cancelled_after_response.then(|| "cancelled".into()),
         cost_usd,
+        estimated_openai_cost_usd,
     }
 }
 
@@ -357,6 +361,7 @@ pub(crate) async fn transcribe_provider_file_with_progress(
                             latency_ms: started.elapsed().as_millis(),
                             category: Some("cancelled".into()),
                             cost_usd: None,
+                            estimated_openai_cost_usd: None,
                         });
                         return Err(AppError::Cancelled);
                     }
@@ -370,6 +375,7 @@ pub(crate) async fn transcribe_provider_file_with_progress(
                             attempt,
                             latency_ms,
                             success.cost,
+                            success.estimated_openai_cost_usd,
                             cancelled_after_response,
                         ));
                         if cancelled_after_response {
@@ -396,6 +402,7 @@ pub(crate) async fn transcribe_provider_file_with_progress(
                                     latency_ms: started.elapsed().as_millis(),
                                     category: Some(error_category(&classified.error).into()),
                                     cost_usd: classified.cost_usd,
+                                    estimated_openai_cost_usd: classified.estimated_openai_cost_usd,
                                 });
                                 return Err(err);
                             }
@@ -410,6 +417,7 @@ pub(crate) async fn transcribe_provider_file_with_progress(
                                     latency_ms: started.elapsed().as_millis(),
                                     category: Some(error_category(&classified.error).into()),
                                     cost_usd: classified.cost_usd,
+                                    estimated_openai_cost_usd: classified.estimated_openai_cost_usd,
                                 });
                                 tracing::warn!(
                                     attempt,
@@ -552,6 +560,7 @@ async fn one_attempt(
                 http_status: Some(status),
                 retry_after: None,
                 cost_usd: None,
+                estimated_openai_cost_usd: None,
             });
         }
     };
@@ -569,15 +578,18 @@ async fn one_attempt(
         http_status: Some(status),
         retry_after: None,
         cost_usd: None,
+        estimated_openai_cost_usd: None,
     })?;
-    let usage = parsed.get("usage").cloned();
+    let usage = parsed.get("usage");
     // Only OpenRouter provides a confirmed USD cost in the transcription response.
     let cost = usage
-        .as_ref()
         .filter(|_| provider == TranscriptionProvider::OpenRouter)
         .and_then(|u| u.get("cost"))
         .and_then(|v| v.as_f64())
         .filter(|cost| cost.is_finite() && *cost >= 0.0);
+    let estimated_openai_cost_usd = usage
+        .filter(|_| provider == TranscriptionProvider::OpenAi)
+        .and_then(|usage| super::estimate_openai_cost_usd(model, usage));
     let text = parsed
         .get("text")
         .and_then(|v| v.as_str())
@@ -587,12 +599,14 @@ async fn one_attempt(
             http_status: Some(status),
             retry_after: None,
             cost_usd: cost,
+            estimated_openai_cost_usd,
         })?
         .to_string();
     Ok(TranscriptionSuccess {
         text,
         usage_json: usage.map(|u| u.to_string()),
         cost,
+        estimated_openai_cost_usd,
         generation_id,
         latency_ms: 0,
         attempt: 1,
@@ -612,6 +626,7 @@ fn classify_openai_http(status: u16, retry_after: Option<Duration>, body: &str) 
             http_status: Some(status),
             retry_after: None,
             cost_usd: None,
+            estimated_openai_cost_usd: None,
         };
     }
     classify_http_status(status, retry_after)
@@ -722,7 +737,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openai_uses_only_its_contract_and_does_not_infer_cost() {
+    async fn openai_uses_only_its_contract_and_estimates_duration_separately() {
         let server = MockServer::start_async().await;
         let expected_body = "name=\"languages[]\"";
         let service = server.mock(|when, then| {
@@ -736,7 +751,7 @@ mod tests {
                 .body_includes("ru");
             then.status(200).json_body(serde_json::json!({
                 "text": "Привет",
-                "usage": { "type": "tokens", "input_tokens": 12, "cost": 99.0 }
+                "usage": { "type": "duration", "seconds": 15, "cost": 99.0 }
             }));
         });
         let dir = tempfile::tempdir().unwrap();
@@ -761,14 +776,17 @@ mod tests {
         service.assert();
         assert_eq!(result.text, "Привет");
         assert_eq!(result.cost, None);
-        assert!(result.usage_json.unwrap().contains("input_tokens"));
+        let expected_estimate = 0.001125;
+        assert!((result.estimated_openai_cost_usd.unwrap() - expected_estimate).abs() < 1e-12);
+        assert!(result.usage_json.unwrap().contains("seconds"));
         assert!(progress.iter().any(|event| matches!(
             event,
             SttProgress::Finished {
                 outcome: "success",
                 cost_usd: None,
+                estimated_openai_cost_usd: Some(estimate),
                 ..
-            }
+            } if (estimate - expected_estimate).abs() < 1e-12
         )));
     }
 
@@ -828,7 +846,7 @@ mod tests {
     #[test]
     fn cancelled_success_response_keeps_provider_cost_and_http_status() {
         assert_eq!(
-            successful_http_attempt_progress(2, 125, Some(0.031), true),
+            successful_http_attempt_progress(2, 125, Some(0.031), None, true),
             SttProgress::Finished {
                 attempt: 2,
                 outcome: "cancelled",
@@ -836,6 +854,7 @@ mod tests {
                 latency_ms: 125,
                 category: Some("cancelled".into()),
                 cost_usd: Some(0.031),
+                estimated_openai_cost_usd: None,
             }
         );
     }
@@ -1188,6 +1207,46 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err, AppError::ResponseMalformed);
+    }
+
+    #[tokio::test]
+    async fn malformed_openai_transcript_retains_reported_duration_estimate() {
+        let server = MockServer::start_async().await;
+        let service = server.mock(|when, then| {
+            when.method(POST).path("/audio/transcriptions");
+            then.status(200).json_body(serde_json::json!({
+                "usage": { "type": "duration", "seconds": 60 }
+            }));
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let mut progress = Vec::new();
+        let result = transcribe_provider_file_with_progress(
+            &build_stt_client(Duration::from_secs(2)).unwrap(),
+            TranscriptionProvider::OpenAi,
+            &server.base_url(),
+            "openai-fixture-key",
+            OPENAI_MODEL,
+            None,
+            &wav_fixture(dir.path()),
+            RetryPolicy::default(),
+            Duration::from_secs(1),
+            rx,
+            |event| progress.push(event),
+        )
+        .await;
+        service.assert();
+        assert_eq!(result.unwrap_err(), AppError::ResponseMalformed);
+        assert!(progress.iter().any(|event| matches!(
+            event,
+            SttProgress::Finished {
+                outcome: "error",
+                http_status: Some(200),
+                cost_usd: None,
+                estimated_openai_cost_usd: Some(estimate),
+                ..
+            } if (estimate - 0.0045).abs() < 1e-12
+        )));
     }
 
     #[tokio::test]

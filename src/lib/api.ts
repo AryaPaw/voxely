@@ -52,17 +52,27 @@ export interface UsageStatistics {
   interrupted: number;
   apiRequests: number;
   reportedCostUsd: number;
+  estimatedOpenaiCostUsd: number | null;
   unpricedAttempts: number;
   audioDurationMs: number;
   trimmedDurationMs: number;
   measuredAudioDurationMs: number;
   measuredDictations: number;
-  daily: Array<{ date: string; dictations: number; apiRequests: number; reportedCostUsd: number }>;
+  daily: Array<{
+    date: string;
+    dictations: number;
+    apiRequests: number;
+    reportedCostUsd: number;
+    hasReportedCost: boolean;
+    estimatedOpenaiCostUsd: number | null;
+  }>;
   models: Array<{
     model: string;
     dictations: number;
     apiRequests: number;
     reportedCostUsd: number;
+    hasReportedCost: boolean;
+    estimatedOpenaiCostUsd: number | null;
     unpricedAttempts: number;
   }>;
 }

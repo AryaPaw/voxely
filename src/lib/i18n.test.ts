@@ -50,7 +50,7 @@ describe("messagesFor", () => {
 
   it("formats incomplete API cost without Russian count inflection", () => {
     expect(messagesFor("ru").statisticsIncomplete.replace("{count}", "1")).toBe(
-      "API-попытки без подтвержденной стоимости: 1. Итоговая сумма неполная.",
+      "Запросов без цены в ответе провайдера: 1.",
     );
   });
 

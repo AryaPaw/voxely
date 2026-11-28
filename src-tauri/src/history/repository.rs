@@ -6,6 +6,7 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::error::AppError;
+use crate::transcription::{estimate_openai_cost_usd, OPENAI_MODEL};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -115,6 +116,7 @@ pub struct UsageStatistics {
     pub interrupted: i64,
     pub api_requests: i64,
     pub reported_cost_usd: f64,
+    pub estimated_openai_cost_usd: Option<f64>,
     pub unpriced_attempts: i64,
     pub audio_duration_ms: i64,
     pub trimmed_duration_ms: i64,
@@ -131,6 +133,8 @@ pub struct UsageStatisticsBucket {
     pub dictations: i64,
     pub api_requests: i64,
     pub reported_cost_usd: f64,
+    pub has_reported_cost: bool,
+    pub estimated_openai_cost_usd: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -140,6 +144,8 @@ pub struct UsageStatisticsModel {
     pub dictations: i64,
     pub api_requests: i64,
     pub reported_cost_usd: f64,
+    pub has_reported_cost: bool,
+    pub estimated_openai_cost_usd: Option<f64>,
     pub unpriced_attempts: i64,
 }
 
@@ -209,13 +215,78 @@ impl HistoryRepo {
         .map_err(|e| AppError::StorageFailed(e.to_string()))?;
         ensure_search_text_column(&conn)?;
         ensure_silence_metrics_columns(&conn)?;
-        ensure_usage_operation_column(&conn)?;
+        ensure_usage_attempt_columns(&conn)?;
         let repo = Self { conn };
         repo.backfill_search_text()?;
         repo.backfill_usage_statistics()?;
         repo.remove_legacy_cancelled_usage()?;
         repo.prune_usage_statistics(Utc::now() - chrono::Duration::days(90))?;
+        repo.backfill_openai_cost_estimates()?;
         Ok(repo)
+    }
+
+    fn backfill_openai_cost_estimates(&self) -> Result<(), AppError> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )
+        .map_err(storage_err)?;
+        let first_run = tx
+            .execute(
+                "INSERT OR IGNORE INTO usage_meta(key,value) VALUES('openai-estimates-v1','done')",
+                [],
+            )
+            .map_err(storage_err)?;
+        if first_run != 0 {
+            // History stores only the last committed response. A subsequent failed or
+            // cancelled retry can still leave that earlier response in the recording.
+            // A gap after the match could instead hide the attempt that produced the
+            // saved response, so skip it rather than charge the wrong day.
+            let mut stmt = tx.prepare(
+                "SELECT u.attempt_id,r.usage_json
+                 FROM recordings r
+                 JOIN transcription_attempts matched ON matched.id=(
+                     SELECT a.id FROM transcription_attempts a
+                     WHERE a.recording_id=r.id AND a.outcome='success' AND a.ended_at<=r.completed_at
+                     ORDER BY a.ended_at DESC,a.attempt_number DESC LIMIT 1
+                 )
+                 JOIN usage_attempts u ON u.recording_id=r.id AND u.attempt_id=matched.id
+                 WHERE r.provider='openai' AND r.model=?1 AND typeof(r.usage_json)='text'
+                   AND u.operation_kind='dictation' AND u.cost_usd IS NULL
+                   AND u.estimated_openai_cost_usd IS NULL
+                   AND r.attempt_count - matched.attempt_number = (
+                       SELECT COUNT(DISTINCT a.attempt_number) FROM transcription_attempts a
+                       WHERE a.recording_id=r.id AND a.attempt_number>matched.attempt_number
+                         AND a.attempt_number<=r.attempt_count
+                   )",
+            ).map_err(storage_err)?;
+            let rows = stmt
+                .query_map([OPENAI_MODEL], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(storage_err)?;
+            let mut estimates = Vec::new();
+            for row in rows {
+                let (attempt_id, usage_json) = row.map_err(storage_err)?;
+                let Ok(usage) = serde_json::from_str(&usage_json) else {
+                    continue;
+                };
+                if let Some(cost) = estimate_openai_cost_usd(OPENAI_MODEL, &usage) {
+                    estimates.push((attempt_id, cost));
+                }
+            }
+            let mut update = tx
+                .prepare(
+                    "UPDATE usage_attempts SET estimated_openai_cost_usd=?2 WHERE attempt_id=?1",
+                )
+                .map_err(storage_err)?;
+            for (attempt_id, cost) in estimates {
+                update
+                    .execute(params![attempt_id, cost])
+                    .map_err(storage_err)?;
+            }
+        }
+        tx.commit().map_err(storage_err)
     }
 
     /// First prepared API variant wins, so retries never multiply pause savings.
@@ -509,6 +580,7 @@ impl HistoryRepo {
             interrupted: 0,
             api_requests: 0,
             reported_cost_usd: 0.0,
+            estimated_openai_cost_usd: None,
             unpriced_attempts: 0,
             audio_duration_ms: 0,
             trimmed_duration_ms: 0,
@@ -556,6 +628,8 @@ impl HistoryRepo {
                     dictations: 0,
                     api_requests: 0,
                     reported_cost_usd: 0.0,
+                    has_reported_cost: false,
+                    estimated_openai_cost_usd: None,
                 });
             d.dictations += 1;
             let m = models
@@ -565,27 +639,32 @@ impl HistoryRepo {
                     dictations: 0,
                     api_requests: 0,
                     reported_cost_usd: 0.0,
+                    has_reported_cost: false,
+                    estimated_openai_cost_usd: None,
                     unpriced_attempts: 0,
                 });
             m.dictations += 1;
             if let Some(v) = cost {
                 stats.reported_cost_usd += v;
                 d.reported_cost_usd += v;
+                d.has_reported_cost = true;
                 m.reported_cost_usd += v;
+                m.has_reported_cost = true;
             }
         }
-        let mut stmt = self.conn.prepare("SELECT occurred_at,model,cost_usd FROM usage_attempts WHERE occurred_at>=?1 AND occurred_at<?2").map_err(storage_err)?;
+        let mut stmt = self.conn.prepare("SELECT occurred_at,model,cost_usd,estimated_openai_cost_usd FROM usage_attempts WHERE occurred_at>=?1 AND occurred_at<?2").map_err(storage_err)?;
         let rows = stmt
             .query_map(params![start_s, end_s], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, Option<f64>>(2)?,
+                    r.get::<_, Option<f64>>(3)?,
                 ))
             })
             .map_err(storage_err)?;
         for row in rows {
-            let (at, model, cost) = row.map_err(storage_err)?;
+            let (at, model, cost, estimated) = row.map_err(storage_err)?;
             stats.api_requests += 1;
             let date = local_date(&at);
             let d = daily
@@ -595,6 +674,8 @@ impl HistoryRepo {
                     dictations: 0,
                     api_requests: 0,
                     reported_cost_usd: 0.0,
+                    has_reported_cost: false,
+                    estimated_openai_cost_usd: None,
                 });
             d.api_requests += 1;
             let m = models
@@ -604,16 +685,25 @@ impl HistoryRepo {
                     dictations: 0,
                     api_requests: 0,
                     reported_cost_usd: 0.0,
+                    has_reported_cost: false,
+                    estimated_openai_cost_usd: None,
                     unpriced_attempts: 0,
                 });
             m.api_requests += 1;
             if let Some(v) = cost {
                 stats.reported_cost_usd += v;
                 d.reported_cost_usd += v;
+                d.has_reported_cost = true;
                 m.reported_cost_usd += v;
+                m.has_reported_cost = true;
             } else {
                 stats.unpriced_attempts += 1;
                 m.unpriced_attempts += 1;
+            }
+            if let Some(estimated) = estimated {
+                *stats.estimated_openai_cost_usd.get_or_insert(0.0) += estimated;
+                *d.estimated_openai_cost_usd.get_or_insert(0.0) += estimated;
+                *m.estimated_openai_cost_usd.get_or_insert(0.0) += estimated;
             }
         }
         let mut local_day = start.with_timezone(&chrono::Local).date_naive();
@@ -627,6 +717,8 @@ impl HistoryRepo {
                 dictations: 0,
                 api_requests: 0,
                 reported_cost_usd: 0.0,
+                has_reported_cost: false,
+                estimated_openai_cost_usd: None,
             });
             local_day += chrono::Duration::days(1);
         }
@@ -1142,7 +1234,7 @@ impl HistoryRepo {
         attempt: &TranscriptionAttempt,
         cost_usd: Option<f64>,
     ) -> Result<(), AppError> {
-        self.record_attempt_inner(attempt, cost_usd, None)
+        self.record_attempt_inner(attempt, cost_usd, None, None)
     }
 
     pub fn record_attempt_for_model(
@@ -1150,8 +1242,9 @@ impl HistoryRepo {
         attempt: &TranscriptionAttempt,
         cost_usd: Option<f64>,
         model: &str,
+        estimated_openai_cost_usd: Option<f64>,
     ) -> Result<(), AppError> {
-        self.record_attempt_inner(attempt, cost_usd, Some(model))
+        self.record_attempt_inner(attempt, cost_usd, Some(model), estimated_openai_cost_usd)
     }
 
     fn record_attempt_inner(
@@ -1159,6 +1252,7 @@ impl HistoryRepo {
         attempt: &TranscriptionAttempt,
         cost_usd: Option<f64>,
         model: Option<&str>,
+        estimated_openai_cost_usd: Option<f64>,
     ) -> Result<(), AppError> {
         let tx = self
             .conn
@@ -1198,7 +1292,7 @@ impl HistoryRepo {
             ],
         )
         .map_err(|e| AppError::StorageFailed(e.to_string()))?;
-        tx.execute("INSERT OR IGNORE INTO usage_attempts(attempt_id,recording_id,occurred_at,model,cost_usd) SELECT ?1,?2,?3,COALESCE(?5,model),?4 FROM recordings WHERE id=?2 AND NOT EXISTS(SELECT 1 FROM usage_suppressed WHERE recording_id=?2)", params![attempt.id, attempt.recording_id, attempt.ended_at.unwrap_or(attempt.started_at).to_rfc3339(), cost_usd, model]).map_err(storage_err)?;
+        tx.execute("INSERT OR IGNORE INTO usage_attempts(attempt_id,recording_id,occurred_at,model,cost_usd,estimated_openai_cost_usd) SELECT ?1,?2,?3,COALESCE(?5,model),?4,?6 FROM recordings WHERE id=?2 AND NOT EXISTS(SELECT 1 FROM usage_suppressed WHERE recording_id=?2)", params![attempt.id, attempt.recording_id, attempt.ended_at.unwrap_or(attempt.started_at).to_rfc3339(), cost_usd, model, estimated_openai_cost_usd]).map_err(storage_err)?;
         tx.commit()
             .map_err(|e| AppError::StorageFailed(e.to_string()))?;
         Ok(())
@@ -1283,7 +1377,7 @@ fn ensure_silence_metrics_columns(conn: &Connection) -> Result<(), AppError> {
     Ok(())
 }
 
-fn ensure_usage_operation_column(conn: &Connection) -> Result<(), AppError> {
+fn ensure_usage_attempt_columns(conn: &Connection) -> Result<(), AppError> {
     let mut statement = conn
         .prepare("PRAGMA table_info(usage_attempts)")
         .map_err(storage_err)?;
@@ -1294,6 +1388,13 @@ fn ensure_usage_operation_column(conn: &Connection) -> Result<(), AppError> {
         .map_err(storage_err)?;
     if !columns.iter().any(|column| column == "operation_kind") {
         conn.execute_batch("ALTER TABLE usage_attempts ADD COLUMN operation_kind TEXT NOT NULL DEFAULT 'dictation' CHECK(operation_kind IN ('dictation','compare'))")
+            .map_err(storage_err)?;
+    }
+    if !columns
+        .iter()
+        .any(|column| column == "estimated_openai_cost_usd")
+    {
+        conn.execute_batch("ALTER TABLE usage_attempts ADD COLUMN estimated_openai_cost_usd REAL CHECK(estimated_openai_cost_usd >= 0)")
             .map_err(storage_err)?;
     }
     Ok(())
@@ -1946,6 +2047,126 @@ mod tests {
     }
 
     #[test]
+    fn openai_estimates_backfill_only_retained_recorded_responses_and_survive_history_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("openai-estimates.db");
+        let repo = HistoryRepo::open(&path).unwrap();
+        let now = Utc::now();
+        let at = now - chrono::Duration::days(1);
+        let old = now - chrono::Duration::days(91);
+        let add_recording = |id: &str, provider: &str, ended_at, usage: &str| {
+            let mut rec = new_recording(OPENAI_MODEL.into());
+            rec.id = id.into();
+            rec.provider = provider.into();
+            rec.created_at = ended_at;
+            rec.completed_at = Some(ended_at + chrono::Duration::seconds(1));
+            rec.status = RecordingStatus::Completed;
+            rec.usage_json = Some(usage.into());
+            repo.insert(&rec).unwrap();
+            let attempt = TranscriptionAttempt {
+                id: format!("{id}-success"),
+                recording_id: id.into(),
+                attempt_number: 1,
+                started_at: ended_at,
+                ended_at: Some(ended_at),
+                outcome: "success".into(),
+                error_category: None,
+                http_status: Some(200),
+                latency_ms: Some(0),
+            };
+            repo.insert_attempt(&attempt).unwrap();
+            attempt
+        };
+        let duration = r#"{"type":"duration","seconds":15}"#;
+        let previous = add_recording("openai", "openai", at, duration);
+        let mut later_uncommitted = previous.clone();
+        later_uncommitted.id = "later-uncommitted".into();
+        later_uncommitted.attempt_number = 2;
+        later_uncommitted.started_at = at + chrono::Duration::seconds(5);
+        later_uncommitted.ended_at = Some(later_uncommitted.started_at);
+        repo.insert_attempt(&later_uncommitted).unwrap();
+        add_recording("missing-last-attempt", "openai", at, duration);
+        let mut missing_last = repo.get("missing-last-attempt").unwrap().unwrap();
+        missing_last.attempt_count = 2;
+        missing_last.completed_at = Some(at + chrono::Duration::hours(1));
+        repo.update(&missing_last).unwrap();
+        add_recording(
+            "unknown",
+            "openai",
+            at,
+            r#"{"type":"duration","seconds":-1}"#,
+        );
+        add_recording("expired", "openai", old, duration);
+        add_recording("other-provider", "openrouter", at, duration);
+        add_recording("removed", "openai", at, duration);
+        repo.delete_usage_for_recording("removed").unwrap();
+        repo.conn
+            .execute_batch(
+                "ALTER TABLE usage_attempts DROP COLUMN estimated_openai_cost_usd;
+             DELETE FROM usage_meta WHERE key='openai-estimates-v1';",
+            )
+            .unwrap();
+        drop(repo);
+
+        for _ in 0..2 {
+            let repo = HistoryRepo::open(&path).unwrap();
+            let stats = repo.get_usage_statistics(old, now).unwrap();
+            assert_eq!(stats.api_requests, 5);
+            assert_eq!(stats.reported_cost_usd, 0.0);
+            assert_eq!(stats.unpriced_attempts, 5);
+            assert!((stats.estimated_openai_cost_usd.unwrap() - 0.001125).abs() < 1e-12);
+            let estimates_by_day: Vec<_> = stats
+                .daily
+                .iter()
+                .filter_map(|day| {
+                    day.estimated_openai_cost_usd
+                        .map(|value| (day.date.as_str(), value))
+                })
+                .collect();
+            let expected_local_day = local_date(&at.to_rfc3339());
+            assert_eq!(
+                estimates_by_day,
+                [(
+                    expected_local_day.as_str(),
+                    stats.estimated_openai_cost_usd.unwrap()
+                )],
+            );
+            let model = stats
+                .models
+                .iter()
+                .find(|model| model.model == OPENAI_MODEL)
+                .unwrap();
+            assert_eq!(
+                model.estimated_openai_cost_usd,
+                stats.estimated_openai_cost_usd
+            );
+            assert_eq!(model.reported_cost_usd, 0.0);
+            assert!(!model.has_reported_cost);
+            let estimate_id: String = repo.conn.query_row(
+                "SELECT attempt_id FROM usage_attempts WHERE estimated_openai_cost_usd IS NOT NULL",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(estimate_id, previous.id);
+        }
+        let repo = HistoryRepo::open(&path).unwrap();
+        assert!(repo.delete("openai").unwrap());
+        assert!(repo
+            .get_usage_statistics(old, now)
+            .unwrap()
+            .estimated_openai_cost_usd
+            .is_some());
+        repo.clear_usage_statistics().unwrap();
+        drop(repo);
+        let repo = HistoryRepo::open(&path).unwrap();
+        assert_eq!(
+            repo.get_usage_statistics(old, now)
+                .unwrap()
+                .estimated_openai_cost_usd,
+            None
+        );
+    }
+
+    #[test]
     fn usage_counts_retries_partial_cost_and_manual_delete_separately() {
         let dir = tempdir().unwrap();
         let repo = HistoryRepo::open(&dir.path().join("usage.db")).unwrap();
@@ -2123,6 +2344,7 @@ mod tests {
         assert!((stats.reported_cost_usd - 0.125).abs() < 0.0001);
         assert_eq!(stats.daily.len(), 1);
         assert!((stats.daily[0].reported_cost_usd - 0.125).abs() < 0.0001);
+        assert!(stats.daily[0].has_reported_cost);
         assert_eq!(stats.models.len(), 1);
         assert_eq!(stats.models[0].model, rec.model);
         assert!((stats.models[0].reported_cost_usd - 0.125).abs() < 0.0001);
@@ -2164,6 +2386,7 @@ mod tests {
             },
             Some(0.2),
             "vendor/model-b",
+            None,
         )
         .unwrap();
         rec.model = "vendor/model-b".into();
@@ -2703,7 +2926,8 @@ mod tests {
                 "occurred_at",
                 "model",
                 "cost_usd",
-                "operation_kind"
+                "operation_kind",
+                "estimated_openai_cost_usd",
             ]
         );
     }

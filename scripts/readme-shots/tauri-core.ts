@@ -290,6 +290,8 @@ function fixtureUsageStatistics(start: string, end: string): UsageStatistics {
       dictations,
       apiRequests,
       reportedCostUsd,
+      hasReportedCost: reportedCostUsd > 0,
+      estimatedOpenaiCostUsd: null,
     });
     cursor.setDate(cursor.getDate() + 1);
   }
@@ -310,6 +312,7 @@ function fixtureUsageStatistics(start: string, end: string): UsageStatistics {
 
   return {
     ...totals,
+    estimatedOpenaiCostUsd: null,
     completed: Math.max(0, totals.dictations - 2),
     failed: Math.min(2, totals.dictations),
     interrupted: 0,
@@ -325,6 +328,8 @@ function fixtureUsageStatistics(start: string, end: string): UsageStatistics {
         dictations: primaryDictations,
         apiRequests: primaryRequests,
         reportedCostUsd: primaryCost,
+        hasReportedCost: primaryCost > 0,
+        estimatedOpenaiCostUsd: null,
         unpricedAttempts: primaryUnpriced,
       },
       {
@@ -332,6 +337,8 @@ function fixtureUsageStatistics(start: string, end: string): UsageStatistics {
         dictations: totals.dictations - primaryDictations,
         apiRequests: totals.apiRequests - primaryRequests,
         reportedCostUsd: Number((totals.reportedCostUsd - primaryCost).toFixed(6)),
+        hasReportedCost: totals.reportedCostUsd > primaryCost,
+        estimatedOpenaiCostUsd: null,
         unpricedAttempts: unpricedAttempts - primaryUnpriced,
       },
     ].filter((model) => model.dictations > 0 || model.apiRequests > 0),

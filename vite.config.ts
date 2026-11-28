@@ -49,7 +49,8 @@ export default defineConfig({
           lines: 85,
           branches: 85,
         },
-        "src/windows/main/StatisticsPane.tsx": {
+        "src/windows/main/{StatisticsPane.tsx,StatisticsDashboard.tsx,statistics-format.ts}": {
+          perFile: true,
           lines: 85,
           branches: 85,
         },

@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import process from "node:process";
-import { api } from "../../lib/api";
+import { api, type UsageStatistics } from "../../lib/api";
 import { messagesFor } from "../../lib/i18n";
 import { StatisticsPane } from "./StatisticsPane";
 
@@ -16,10 +16,12 @@ vi.mock("recharts", async () => {
       children,
       data,
       dataKey,
+      tickFormatter,
     }: {
       children?: ReactNode;
       data?: unknown[];
       dataKey?: string;
+      tickFormatter?: (value: number) => string;
     }) {
       return createElement(
         "div",
@@ -27,6 +29,10 @@ vi.mock("recharts", async () => {
           "data-chart-component": name,
           "data-chart-data-key": dataKey,
           "data-chart-point-count": data?.length,
+          "data-chart-tick-labels":
+            name === "YAxis" && tickFormatter
+              ? [0, 0.00004, 0.00008].map(tickFormatter).join("|")
+              : undefined,
         },
         createElement(Fragment, null, children),
       );
@@ -43,25 +49,37 @@ vi.mock("recharts", async () => {
   };
 });
 
-const sample = {
+const sample: UsageStatistics = {
   dictations: 1_234,
   completed: 1,
   failed: 1,
   interrupted: 99,
   apiRequests: 3,
   reportedCostUsd: 0.125,
+  estimatedOpenaiCostUsd: null,
   unpricedAttempts: 3,
   audioDurationMs: 125_000,
   trimmedDurationMs: 25_000,
   measuredAudioDurationMs: 100_000,
   measuredDictations: 2,
-  daily: [{ date: "2026-10-02", dictations: 1_234, apiRequests: 3, reportedCostUsd: 0.125 }],
+  daily: [
+    {
+      date: "2026-10-02",
+      dictations: 1_234,
+      apiRequests: 3,
+      reportedCostUsd: 0.125,
+      hasReportedCost: true,
+      estimatedOpenaiCostUsd: null,
+    },
+  ],
   models: [
     {
       model: "vendor/model-a",
       dictations: 2,
       apiRequests: 3,
       reportedCostUsd: 0.125,
+      hasReportedCost: true,
+      estimatedOpenaiCostUsd: null,
       unpricedAttempts: 1,
     },
     {
@@ -69,6 +87,8 @@ const sample = {
       dictations: 1,
       apiRequests: 2,
       reportedCostUsd: 0,
+      hasReportedCost: false,
+      estimatedOpenaiCostUsd: null,
       unpricedAttempts: 2,
     },
   ],
@@ -124,8 +144,8 @@ describe("StatisticsPane", () => {
     const formattedCost = new Intl.NumberFormat(copy.dateLocale, {
       style: "currency",
       currency: "USD",
-      currencyDisplay: "code",
-      minimumFractionDigits: 6,
+      currencyDisplay: "narrowSymbol",
+      minimumFractionDigits: 2,
       maximumFractionDigits: 6,
     }).format(0.125);
     expect(
@@ -133,10 +153,7 @@ describe("StatisticsPane", () => {
         (text) => normalizeLocaleNumber(text) === normalizeLocaleNumber(formattedCost),
       ),
     ).toHaveLength(2);
-    const requestsSummary = screen
-      .getAllByText(copy.statisticsRequests)
-      .find((node) => node.tagName === "P")
-      ?.closest('[data-slot="card"]') as HTMLElement;
+    const requestsSummary = screen.getByRole("button", { name: copy.statisticsMetricRequests });
     expect(
       within(requestsSummary).getByText(
         (text) => normalizeLocaleNumber(text) === normalizeLocaleNumber(formattedRequests),
@@ -149,9 +166,9 @@ describe("StatisticsPane", () => {
     expect(screen.queryByText("Успешность")).not.toBeInTheDocument();
     expect(screen.queryByText("Success rate")).not.toBeInTheDocument();
     expect(screen.getByText(copy.statisticsIncomplete.replace("{count}", "3"))).toBeInTheDocument();
-    expect(screen.getByText("Попыток без подтвержденной стоимости: 1")).toBeInTheDocument();
-    expect(screen.getByText("Попыток без подтвержденной стоимости: 2")).toBeInTheDocument();
-    expect(screen.getByText("Ось Y: API-запросов в день")).toBeInTheDocument();
+    expect(screen.getByText("Без цены: 1")).toBeInTheDocument();
+    expect(screen.getByText("Без цены: 2")).toBeInTheDocument();
+    expect(screen.getByText("API-запросов в день")).toBeInTheDocument();
     expect(screen.getByRole("img").querySelector('[data-chart-component="Bar"]')).toHaveAttribute(
       "data-chart-data-key",
       "apiRequests",
@@ -170,7 +187,7 @@ describe("StatisticsPane", () => {
 
     fireEvent.click(screen.getByRole("button", { name: copy.statisticsMetricRequests }));
     expect(screen.getByRole("img", { name: /API-запросы/ })).toBeInTheDocument();
-    expect(screen.getByText("Ось Y: API-запросов в день")).toBeInTheDocument();
+    expect(screen.getByText("API-запросов в день")).toBeInTheDocument();
     expect(screen.getByRole("img").querySelector('[data-chart-component="Bar"]')).toHaveAttribute(
       "data-chart-data-key",
       "apiRequests",
@@ -179,12 +196,12 @@ describe("StatisticsPane", () => {
 
     fireEvent.click(screen.getByRole("button", { name: copy.statisticsMetricCost }));
     expect(screen.getByRole("img", { name: /USD в день/ })).toBeInTheDocument();
-    expect(screen.getByText("Ось Y: USD в день")).toBeInTheDocument();
+    expect(screen.getByText("USD в день")).toBeInTheDocument();
     expect(screen.getByRole("img").querySelector('[data-chart-component="Bar"]')).toHaveAttribute(
       "data-chart-data-key",
       "reportedCostUsd",
     );
-    expect(screen.getByRole("table", { name: /Расход/ })).toBeInTheDocument();
+    expect(screen.getByRole("table", { name: /Подтверждённый расход/ })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: copy.statisticsMetricRequests }));
     expect(screen.getByRole("img").querySelector('[data-chart-component="Bar"]')).toHaveAttribute(
       "data-chart-data-key",
@@ -202,19 +219,26 @@ describe("StatisticsPane", () => {
       expect(screen.queryByText("Dictations")).not.toBeInTheDocument();
       expect(screen.queryByText("Диктовки")).not.toBeInTheDocument();
       const metrics = screen.getByRole("group", { name: copy.statisticsChartMetric });
-      expect(within(metrics).getAllByRole("button")).toHaveLength(2);
+      expect(
+        within(metrics)
+          .getAllByRole("button")
+          .map((button) => button.getAttribute("aria-label")),
+      ).toEqual([copy.statisticsMetricRequests, copy.statisticsMetricCost]);
       expect(
         within(metrics).getByRole("button", { name: copy.statisticsMetricRequests }),
       ).toHaveAttribute("aria-pressed", "true");
       const models = screen.getByText("vendor/model-a").closest("table")!;
-      expect(within(models).getAllByRole("columnheader")).toHaveLength(3);
       expect(
-        within(models).getByRole("columnheader", { name: copy.statisticsRequests }),
-      ).toBeInTheDocument();
-      const summary = screen
-        .getByText(copy.statisticsAudio)
-        .closest('[data-slot="card"]')!.parentElement!;
-      expect(summary.querySelectorAll('[data-slot="card"]')).toHaveLength(4);
+        within(models)
+          .getAllByRole("columnheader")
+          .map((header) => header.textContent),
+      ).toEqual([copy.statisticsModel, copy.statisticsModelRequests, copy.statisticsModelCost]);
+      expect(screen.getByRole("region", { name: copy.statisticsRecordingTime })).toContainElement(
+        screen.getByText(copy.statisticsTrimmed),
+      );
+      expect(
+        screen.queryByRole("button", { name: copy.statisticsMetricOpenAiEstimate }),
+      ).not.toBeInTheDocument();
     },
   );
 
@@ -295,6 +319,20 @@ describe("StatisticsPane", () => {
     },
   );
 
+  it.each(["From", "To"])("recovers from an out-of-bounds year in %s", async (field) => {
+    vi.mocked(api.usageStatistics).mockResolvedValue(sample);
+    const copy = messagesFor("en");
+    render(<StatisticsPane copy={copy} />);
+    fireEvent.click(screen.getByRole("button", { name: copy.statisticsCustom }));
+    await screen.findByText("vendor/model-a");
+    const calls = vi.mocked(api.usageStatistics).mock.calls.length;
+    fireEvent.change(screen.getByLabelText(field), { target: { value: "999999-01-01" } });
+    expect(screen.getByText(copy.statisticsChooseValidRange)).toBeInTheDocument();
+    expect(api.usageStatistics).toHaveBeenCalledTimes(calls);
+    fireEvent.click(screen.getByRole("button", { name: copy.statisticsDays7 }));
+    expect(await screen.findByText("vendor/model-a")).toBeInTheDocument();
+  });
+
   it.each([7, 30, 90])("loads the %i-day preset after an invalid custom range", async (days) => {
     vi.mocked(api.usageStatistics).mockResolvedValue(sample);
     render(<StatisticsPane copy={messagesFor("en")} />);
@@ -355,7 +393,7 @@ describe("StatisticsPane", () => {
     expect(dashboard).toHaveAttribute("aria-busy", "true");
     expect(dashboard.querySelector('[data-slot="chart"]')).toBe(chart);
     expect(screen.getByText("vendor/model-a")).toBe(existingModel);
-    expect(screen.getByText(copy.statisticsLoading)).toHaveAttribute("role", "status");
+    expect(screen.getByRole("status")).toHaveTextContent(copy.statisticsLoading);
     expect(screen.getByText(initialRange)).toBeInTheDocument();
 
     await act(async () => {
@@ -363,7 +401,7 @@ describe("StatisticsPane", () => {
       await nextPeriod.promise;
     });
 
-    expect(screen.getByText("222", { selector: "p" })).toBeInTheDocument();
+    expect(screen.getByText("222")).toBeInTheDocument();
     expect(dashboard).toHaveAttribute("aria-busy", "false");
     expect(dashboard.querySelector('[data-slot="chart"]')).toBe(chart);
     expect(screen.queryByText(copy.statisticsLoading)).not.toBeInTheDocument();
@@ -440,12 +478,12 @@ describe("StatisticsPane", () => {
     await waitFor(() => expect(api.usageStatistics).toHaveBeenCalledTimes(2));
 
     refreshed.resolve({ ...sample, apiRequests: 222 });
-    expect(await screen.findByText("222", { selector: "p" })).toBeInTheDocument();
+    expect(await screen.findByText("222")).toBeInTheDocument();
     await act(async () => {
       initial.resolve(sample);
       await initial.promise;
     });
-    expect(screen.getByText("222", { selector: "p" })).toBeInTheDocument();
+    expect(screen.getByText("222")).toBeInTheDocument();
   });
 
   it("does not show an error from an older refresh after the latest one succeeded", async () => {
@@ -470,6 +508,66 @@ describe("StatisticsPane", () => {
     expect(screen.queryByText("Success rate")).not.toBeInTheDocument();
   });
 
+  it.each(["en", "ru"] as const)(
+    "shows the OpenAI estimate across statistics in %s",
+    async (locale) => {
+      const estimatedOpenaiCostUsd = 0.001125;
+      vi.mocked(api.usageStatistics).mockResolvedValue({
+        ...sample,
+        estimatedOpenaiCostUsd,
+        daily: [
+          { ...sample.daily[0], estimatedOpenaiCostUsd },
+          { ...sample.daily[0], date: "2026-10-03" },
+        ],
+        models: [
+          sample.models[0],
+          { ...sample.models[1], model: "gpt-transcribe", estimatedOpenaiCostUsd },
+        ],
+      });
+      const copy = messagesFor(locale);
+      render(<StatisticsPane copy={copy} />);
+      const estimate = await screen.findByRole("button", {
+        name: copy.statisticsMetricOpenAiEstimate,
+      });
+      expect(within(estimate).getByText(/0[.,]001125/)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: copy.statisticsMetricCost }));
+      expect(screen.getByText(copy.statisticsCostHint)).toBeInTheDocument();
+      expect(
+        screen.getByText(copy.statisticsIncomplete.replace("{count}", "3")),
+      ).toBeInTheDocument();
+      const model = within(
+        screen.getByRole("rowheader", { name: "gpt-transcribe" }).closest("tr")!,
+      );
+      expect(
+        screen.getByRole("columnheader", { name: copy.statisticsModelEstimatedCost }),
+      ).toBeInTheDocument();
+      expect(model.getByText(/0[.,]001125/)).toBeInTheDocument();
+      expect(model.getByText(copy.statisticsCostUnavailable)).toBeInTheDocument();
+      expect(model.queryByText(/0[.,]000000/)).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: copy.statisticsMetricOpenAiEstimate }));
+      expect(screen.getByText(copy.statisticsOpenAiEstimateHint)).toBeInTheDocument();
+      const chart = screen.getByRole("img", {
+        name: new RegExp(copy.statisticsMetricOpenAiEstimate),
+      });
+      expect(chart.querySelector('[data-chart-component="Bar"]')).toHaveAttribute(
+        "data-chart-data-key",
+        "estimatedOpenaiCostUsd",
+      );
+      const numberFormat = new Intl.NumberFormat(copy.dateLocale, { maximumFractionDigits: 6 });
+      expect(chart.querySelector('[data-chart-component="YAxis"]')).toHaveAttribute(
+        "data-chart-tick-labels",
+        [0, 0.00004, 0.00008].map(numberFormat.format).join("|"),
+      );
+      fireEvent.click(screen.getByText(copy.statisticsChartData));
+      const daily = within(
+        screen.getByRole("table", { name: new RegExp(copy.statisticsMetricOpenAiEstimate) }),
+      );
+      expect(daily.getByText(/0[.,]001125/)).toBeInTheDocument();
+      expect(daily.getByText(copy.statisticsCostUnavailable)).toBeInTheDocument();
+    },
+  );
+
   it("shows the metric-specific empty state and handles an API error", async () => {
     vi.mocked(api.usageStatistics).mockResolvedValue({
       ...sample,
@@ -479,22 +577,104 @@ describe("StatisticsPane", () => {
       apiRequests: 0,
       reportedCostUsd: 0,
       unpricedAttempts: 0,
-      daily: [{ date: "2026-10-02", dictations: 0, apiRequests: 0, reportedCostUsd: 0 }],
+      daily: [{ ...sample.daily[0], dictations: 0, apiRequests: 0, reportedCostUsd: 0 }],
       models: [],
     });
     const copy = messagesFor("en");
     render(<StatisticsPane copy={copy} />);
-    expect(
-      await screen.findByText("No values for this metric in the selected period."),
-    ).toBeInTheDocument();
-    expect(screen.queryByText("Success rate")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByText("Show daily values"));
-    expect(screen.getByRole("table", { name: /API requests/ })).toBeInTheDocument();
+    expect(await screen.findByText(copy.statisticsEmpty)).toBeInTheDocument();
+    expect(screen.queryByRole("img")).not.toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
 
     vi.mocked(api.usageStatistics).mockRejectedValueOnce(new Error("statistics unavailable"));
     fireEvent.click(screen.getByRole("button", { name: "7 days" }));
     expect(await screen.findByRole("alert")).toBeInTheDocument();
-    expect(screen.getByText(copy.statisticsMetricEmpty)).toBeInTheDocument();
+    expect(screen.getByText(copy.statisticsEmpty)).toBeInTheDocument();
+    vi.mocked(api.usageStatistics).mockResolvedValueOnce(sample);
+    fireEvent.click(screen.getByRole("button", { name: copy.retryLoad }));
+    expect(await screen.findByText("vendor/model-a")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("adapts to estimated-only, unknown-price and confirmed-free periods", async () => {
+    const copy = messagesFor("en");
+    const estimated = {
+      ...sample,
+      reportedCostUsd: 0,
+      estimatedOpenaiCostUsd: 0.0126,
+      daily: [
+        {
+          ...sample.daily[0],
+          hasReportedCost: false,
+          reportedCostUsd: 0,
+          estimatedOpenaiCostUsd: 0.0126,
+        },
+      ],
+      models: [{ ...sample.models[1], model: "gpt-transcribe", estimatedOpenaiCostUsd: 0.0126 }],
+    };
+    const query = vi.mocked(api.usageStatistics).mockResolvedValueOnce(estimated);
+    render(<StatisticsPane copy={copy} />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: copy.statisticsMetricOpenAiEstimate }),
+    );
+    expect(
+      screen.queryByRole("columnheader", { name: copy.statisticsModelCost }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: copy.statisticsMetricCost }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("img")).toHaveAccessibleName(/OpenAI estimate/);
+    query.mockResolvedValueOnce({
+      ...sample,
+      reportedCostUsd: 0,
+      models: [sample.models[1]],
+      daily: [{ ...sample.daily[0], hasReportedCost: false, reportedCostUsd: 0 }],
+    });
+    fireEvent.click(screen.getByRole("button", { name: copy.statisticsDays7 }));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: copy.statisticsMetricOpenAiEstimate }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(screen.getByRole("img")).toHaveAccessibleName(/API requests/);
+    expect(screen.getByRole("table", { name: copy.statisticsModels })).toHaveTextContent(
+      copy.statisticsModelRequests,
+    );
+    expect(
+      screen.queryByRole("columnheader", { name: copy.statisticsModelEstimatedCost }),
+    ).not.toBeInTheDocument();
+    query.mockResolvedValueOnce({
+      ...sample,
+      reportedCostUsd: 0,
+      unpricedAttempts: 0,
+      models: [{ ...sample.models[0], reportedCostUsd: 0, unpricedAttempts: 0 }],
+      daily: [
+        { ...sample.daily[0], reportedCostUsd: 0, hasReportedCost: true },
+        { ...sample.daily[0], date: "2026-10-03", reportedCostUsd: 0, hasReportedCost: false },
+      ],
+    });
+    fireEvent.click(screen.getByRole("button", { name: copy.statisticsDays90 }));
+    fireEvent.click(await screen.findByRole("button", { name: copy.statisticsMetricCost }));
+    expect(screen.getByRole("img")).toHaveAccessibleName(/Confirmed spend/);
+    fireEvent.click(screen.getByText(copy.statisticsChartData));
+    const daily = within(screen.getByRole("table", { name: /Confirmed spend/ }));
+    expect(daily.getByText("$0.00")).toBeInTheDocument();
+    expect(daily.getByText(copy.statisticsCostUnavailable)).toBeInTheDocument();
+  });
+
+  it("shows a recorded zero estimate as data", async () => {
+    vi.mocked(api.usageStatistics).mockResolvedValue({
+      ...sample,
+      estimatedOpenaiCostUsd: 0,
+      daily: [{ ...sample.daily[0], estimatedOpenaiCostUsd: 0 }],
+    });
+    const copy = messagesFor("en");
+    render(<StatisticsPane copy={copy} />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: copy.statisticsMetricOpenAiEstimate }),
+    );
+    expect(screen.getByRole("img", { name: /OpenAI estimate/ })).toBeInTheDocument();
+    expect(screen.queryByText(copy.statisticsMetricEmpty)).not.toBeInTheDocument();
   });
 
   it("keeps the previous populated snapshot and range when a timeframe request fails", async () => {
@@ -519,10 +699,7 @@ describe("StatisticsPane", () => {
 
     expect(await screen.findByText("vendor/model-a")).toBeInTheDocument();
     expect(screen.getByText(initialRange)).toBeInTheDocument();
-    const requestsSummary = screen
-      .getAllByText(copy.statisticsRequests)
-      .find((node) => node.tagName === "P")
-      ?.closest('[data-slot="card"]') as HTMLElement;
+    const requestsSummary = screen.getByRole("button", { name: copy.statisticsMetricRequests });
     expect(
       within(requestsSummary).getByText(
         new Intl.NumberFormat(copy.dateLocale).format(sample.apiRequests),
@@ -559,6 +736,22 @@ describe("StatisticsPane", () => {
         copy.statisticsTrimmedCoverage.replace("{known}", "2").replace("{total}", "1,234"),
       ),
     ).toBeInTheDocument();
+  });
+  it("shows captured audio without inventing requests or costs", async () => {
+    const copy = messagesFor("en");
+    vi.mocked(api.usageStatistics).mockResolvedValue({
+      ...sample,
+      apiRequests: 0,
+      reportedCostUsd: 0,
+      unpricedAttempts: 0,
+      audioDurationMs: 4_200_000,
+      models: [{ ...sample.models[1], apiRequests: 0, unpricedAttempts: 0 }],
+      daily: [{ ...sample.daily[0], apiRequests: 0, reportedCostUsd: 0, hasReportedCost: false }],
+    });
+    render(<StatisticsPane copy={copy} />);
+    expect(await screen.findByText("1 hr 10 min.")).toBeInTheDocument();
+    expect(screen.getByText(copy.statisticsMetricEmpty)).toBeInTheDocument();
+    expect(screen.queryByText(copy.statisticsEmpty)).not.toBeInTheDocument();
   });
   it("distinguishes unknown measurements from known zero savings", async () => {
     const query = vi.spyOn(api, "usageStatistics").mockResolvedValue({

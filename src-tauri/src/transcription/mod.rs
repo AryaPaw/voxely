@@ -6,6 +6,16 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const OPENAI_MODEL: &str = "gpt-transcribe";
 
+pub(crate) fn estimate_openai_cost_usd(model: &str, usage: &serde_json::Value) -> Option<f64> {
+    if model != OPENAI_MODEL || usage.get("type")?.as_str()? != "duration" {
+        return None;
+    }
+    let seconds = usage.get("seconds")?.as_f64()?;
+    // https://developers.openai.com/api/docs/models/gpt-transcribe
+    const USD_PER_MINUTE: f64 = 0.0045;
+    (seconds.is_finite() && seconds >= 0.0).then(|| seconds * (USD_PER_MINUTE / 60.0))
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TranscriptionProvider {
@@ -50,6 +60,23 @@ impl TranscriptionProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn openai_estimate_requires_a_supported_model_and_reported_duration() {
+        for usage in [
+            json!({"type": "tokens", "seconds": 15}),
+            json!({"type": "duration"}),
+            json!({"type": "duration", "seconds": "15"}),
+            json!({"type": "duration", "seconds": -1}),
+        ] {
+            assert_eq!(estimate_openai_cost_usd(OPENAI_MODEL, &usage), None);
+        }
+        let duration = json!({"type": "duration", "seconds": 15.5});
+        assert_eq!(estimate_openai_cost_usd("unknown-model", &duration), None);
+        let estimate = estimate_openai_cost_usd(OPENAI_MODEL, &duration).unwrap();
+        assert!((estimate - 0.0011625).abs() < 1e-12);
+    }
 
     #[test]
     fn legacy_recordings_and_settings_keep_openrouter_and_retry_provider_is_explicit() {

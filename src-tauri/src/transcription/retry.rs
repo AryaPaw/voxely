@@ -61,6 +61,7 @@ pub struct ClassifiedError {
     pub http_status: Option<u16>,
     pub retry_after: Option<Duration>,
     pub cost_usd: Option<f64>,
+    pub estimated_openai_cost_usd: Option<f64>,
 }
 
 pub fn classify_http_status(status: u16, retry_after: Option<Duration>) -> ClassifiedError {
@@ -76,6 +77,7 @@ pub fn classify_http_status(status: u16, retry_after: Option<Duration>) -> Class
             http_status: Some(status),
             retry_after,
             cost_usd: None,
+            estimated_openai_cost_usd: None,
         },
         401 | 403 => ClassifiedError {
             class: RetryClass::Terminal,
@@ -83,6 +85,7 @@ pub fn classify_http_status(status: u16, retry_after: Option<Duration>) -> Class
             http_status: Some(status),
             retry_after: None,
             cost_usd: None,
+            estimated_openai_cost_usd: None,
         },
         400 | 404 | 413 | 422 => ClassifiedError {
             class: RetryClass::Terminal,
@@ -94,6 +97,7 @@ pub fn classify_http_status(status: u16, retry_after: Option<Duration>) -> Class
             http_status: Some(status),
             retry_after: None,
             cost_usd: None,
+            estimated_openai_cost_usd: None,
         },
         other if (500..600).contains(&other) => ClassifiedError {
             class: RetryClass::Retryable,
@@ -101,6 +105,7 @@ pub fn classify_http_status(status: u16, retry_after: Option<Duration>) -> Class
             http_status: Some(other),
             retry_after,
             cost_usd: None,
+            estimated_openai_cost_usd: None,
         },
         other => ClassifiedError {
             class: RetryClass::Terminal,
@@ -108,6 +113,7 @@ pub fn classify_http_status(status: u16, retry_after: Option<Duration>) -> Class
             http_status: Some(other),
             retry_after: None,
             cost_usd: None,
+            estimated_openai_cost_usd: None,
         },
     }
 }
@@ -127,6 +133,7 @@ pub fn classify_http(status: u16, retry_after: Option<Duration>, body: &str) -> 
             http_status: Some(status),
             retry_after,
             cost_usd,
+            estimated_openai_cost_usd: None,
         };
     }
     if (status == 400 || status == 404 || status == 422)
@@ -140,6 +147,7 @@ pub fn classify_http(status: u16, retry_after: Option<Duration>, body: &str) -> 
             http_status: Some(status),
             retry_after: None,
             cost_usd,
+            estimated_openai_cost_usd: None,
         };
     }
     let mut classified = classify_http_status(status, retry_after);
@@ -265,6 +273,7 @@ pub fn classify_reqwest(err: &reqwest::Error) -> ClassifiedError {
                 http_status: None,
                 retry_after: None,
                 cost_usd: None,
+                estimated_openai_cost_usd: None,
             };
         }
         return ClassifiedError {
@@ -273,6 +282,7 @@ pub fn classify_reqwest(err: &reqwest::Error) -> ClassifiedError {
             http_status: None,
             retry_after: None,
             cost_usd: None,
+            estimated_openai_cost_usd: None,
         };
     }
     classify_io(&message)
@@ -322,6 +332,7 @@ pub fn classify_io(message: &str) -> ClassifiedError {
         http_status: None,
         retry_after: None,
         cost_usd: None,
+        estimated_openai_cost_usd: None,
     }
 }
 

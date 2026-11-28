@@ -56,6 +56,7 @@ enum PendingAttempt {
     Dictation {
         row: crate::history::repository::TranscriptionAttempt,
         cost_usd: Option<f64>,
+        estimated_openai_cost_usd: Option<f64>,
         model: String,
     },
     Compare {
@@ -85,8 +86,11 @@ impl PendingAttempt {
             Self::Dictation {
                 row,
                 cost_usd,
+                estimated_openai_cost_usd,
                 model,
-            } => history.record_attempt_for_model(row, *cost_usd, model),
+            } => {
+                history.record_attempt_for_model(row, *cost_usd, model, *estimated_openai_cost_usd)
+            }
             Self::Compare {
                 usage, generation, ..
             } => history.record_compare_attempt(usage, generation),
@@ -2887,6 +2891,7 @@ fn emit_stt_progress(
             latency_ms,
             category,
             cost_usd,
+            estimated_openai_cost_usd,
         } => {
             persist_attempt(
                 ctx,
@@ -2898,6 +2903,7 @@ fn emit_stt_progress(
                 *latency_ms,
                 category.clone(),
                 *cost_usd,
+                *estimated_openai_cost_usd,
             )?;
         }
         SttProgress::Attempt(_) | SttProgress::Waiting { .. } => {}
@@ -2930,6 +2936,7 @@ fn persist_attempt(
     latency_ms: u128,
     category: Option<String>,
     cost_usd: Option<f64>,
+    estimated_openai_cost_usd: Option<f64>,
 ) -> Result<(), AppError> {
     let ended = chrono::Utc::now();
     let started = ended - chrono::Duration::milliseconds(latency_ms as i64);
@@ -2944,16 +2951,19 @@ fn persist_attempt(
         http_status: http_status.map(|s| s as i64),
         latency_ms: Some(latency_ms as i64),
     };
-    let result = ctx
-        .history
-        .lock()
-        .record_attempt_for_model(&row, cost_usd, model);
+    let result = ctx.history.lock().record_attempt_for_model(
+        &row,
+        cost_usd,
+        model,
+        estimated_openai_cost_usd,
+    );
     if result.is_err() {
         let mut pending = ctx.pending_attempts.lock();
         if pending.len() < MAX_PENDING_ATTEMPTS {
             pending.push(PendingAttempt::Dictation {
                 row,
                 cost_usd,
+                estimated_openai_cost_usd,
                 model: model.to_string(),
             });
         } else {
@@ -3171,6 +3181,7 @@ fn offset_attempt_number(progress: SttProgress, offset: u32) -> SttProgress {
             latency_ms,
             category,
             cost_usd,
+            estimated_openai_cost_usd,
         } => SttProgress::Finished {
             attempt: attempt.saturating_add(offset),
             outcome,
@@ -3178,6 +3189,7 @@ fn offset_attempt_number(progress: SttProgress, offset: u32) -> SttProgress {
             latency_ms,
             category,
             cost_usd,
+            estimated_openai_cost_usd,
         },
     }
 }
@@ -4578,6 +4590,7 @@ mod tests {
             25,
             None,
             Some(0.125),
+            None,
         )
         .unwrap_err();
         let mut notified = false;
@@ -4586,6 +4599,7 @@ mod tests {
                 text: "paid text".into(),
                 usage_json: None,
                 cost: Some(0.125),
+                estimated_openai_cost_usd: None,
                 generation_id: None,
                 latency_ms: 25,
                 attempt: 1,
@@ -4639,6 +4653,7 @@ mod tests {
                 Some(503),
                 1,
                 None,
+                None,
                 None
             )
             .is_err());
@@ -4675,6 +4690,7 @@ mod tests {
                 "error",
                 Some(503),
                 1,
+                None,
                 None,
                 None
             )
@@ -4713,7 +4729,8 @@ mod tests {
                 Some(200),
                 1,
                 None,
-                Some(0.1)
+                Some(0.1),
+                None,
             )
             .is_err());
             fault
@@ -7426,6 +7443,7 @@ mod tests {
                     40,
                     None,
                     None,
+                    None,
                 )
                 .unwrap();
                 persist_attempt(
@@ -7437,6 +7455,7 @@ mod tests {
                     Some(503),
                     12,
                     Some("retryable".into()),
+                    None,
                     None,
                 )
                 .unwrap();
@@ -7727,6 +7746,7 @@ mod tests {
             25,
             None,
             Some(0.1),
+            None,
         );
 
         assert!(matches!(result, Err(AppError::StorageFailed(_))));
@@ -7754,6 +7774,7 @@ mod tests {
             Some(503),
             40,
             Some("retryable".into()),
+            None,
             None,
         )
         .unwrap();
@@ -8175,6 +8196,7 @@ mod tests {
                 latency_ms: 123,
                 category: Some("rate_limit".into()),
                 cost_usd: Some(0.125),
+                estimated_openai_cost_usd: Some(0.0045),
             },
             1,
         ) {
@@ -8185,6 +8207,7 @@ mod tests {
                 latency_ms,
                 category,
                 cost_usd,
+                estimated_openai_cost_usd,
             } => {
                 assert_eq!(attempt, u32::MAX);
                 assert_eq!(outcome, "error");
@@ -8192,6 +8215,7 @@ mod tests {
                 assert_eq!(latency_ms, 123);
                 assert_eq!(category.as_deref(), Some("rate_limit"));
                 assert_eq!(cost_usd, Some(0.125));
+                assert_eq!(estimated_openai_cost_usd, Some(0.0045));
             }
             _ => panic!("finished progress changed kind"),
         }
