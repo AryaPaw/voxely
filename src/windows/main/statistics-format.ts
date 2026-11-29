@@ -26,13 +26,13 @@ export function formatNumber(value: number, locale: string) {
   return new Intl.NumberFormat(locale).format(value);
 }
 
-export function formatCost(value: number, locale: string) {
+export function formatCost(value: number, locale: string, maximumFractionDigits = 6) {
   return new Intl.NumberFormat(locale, {
     style: "currency",
     currency: "USD",
     currencyDisplay: "narrowSymbol",
     minimumFractionDigits: 2,
-    maximumFractionDigits: 6,
+    maximumFractionDigits,
   }).format(value);
 }
 

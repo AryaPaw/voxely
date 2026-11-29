@@ -17,11 +17,13 @@ vi.mock("recharts", async () => {
       data,
       dataKey,
       tickFormatter,
+      width,
     }: {
       children?: ReactNode;
       data?: unknown[];
       dataKey?: string;
       tickFormatter?: (value: number) => string;
+      width?: number;
     }) {
       return createElement(
         "div",
@@ -29,6 +31,7 @@ vi.mock("recharts", async () => {
           "data-chart-component": name,
           "data-chart-data-key": dataKey,
           "data-chart-point-count": data?.length,
+          "data-chart-width": width,
           "data-chart-tick-labels":
             name === "YAxis" && tickFormatter
               ? [0, 0.00004, 0.00008].map(tickFormatter).join("|")
@@ -149,10 +152,12 @@ describe("StatisticsPane", () => {
       maximumFractionDigits: 6,
     }).format(0.125);
     expect(
-      screen.getAllByText(
+      screen.getByText(
         (text) => normalizeLocaleNumber(text) === normalizeLocaleNumber(formattedCost),
       ),
-    ).toHaveLength(2);
+    ).toBeInTheDocument();
+    const costSummary = screen.getByRole("button", { name: copy.statisticsMetricCost });
+    expect(within(costSummary).getByText(/0,13\s*\$/)).toBeInTheDocument();
     const requestsSummary = screen.getByRole("button", { name: copy.statisticsMetricRequests });
     expect(
       within(requestsSummary).getByText(
@@ -529,8 +534,13 @@ describe("StatisticsPane", () => {
       const estimate = await screen.findByRole("button", {
         name: copy.statisticsMetricOpenAiEstimate,
       });
-      expect(within(estimate).getByText(/0[.,]001125/)).toBeInTheDocument();
+      const yAxis = () => screen.getByRole("img").querySelector('[data-chart-component="YAxis"]');
+      const axisWidth = yAxis()?.getAttribute("data-chart-width");
+      expect(axisWidth).toMatch(/^\d+$/);
+      const roundedEstimate = locale === "en" ? "$0.00" : "0,00 $";
+      expect(within(estimate).getByText(roundedEstimate)).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: copy.statisticsMetricCost }));
+      expect(yAxis()).toHaveAttribute("data-chart-width", axisWidth);
       expect(screen.getByText(copy.statisticsCostHint)).toBeInTheDocument();
       expect(
         screen.getByText(copy.statisticsIncomplete.replace("{count}", "3")),
@@ -546,6 +556,7 @@ describe("StatisticsPane", () => {
       expect(model.queryByText(/0[.,]000000/)).not.toBeInTheDocument();
 
       fireEvent.click(screen.getByRole("button", { name: copy.statisticsMetricOpenAiEstimate }));
+      expect(yAxis()).toHaveAttribute("data-chart-width", axisWidth);
       expect(screen.getByText(copy.statisticsOpenAiEstimateHint)).toBeInTheDocument();
       const chart = screen.getByRole("img", {
         name: new RegExp(copy.statisticsMetricOpenAiEstimate),

@@ -39,7 +39,7 @@ export function StatisticsDashboard({
       key: "reportedCostUsd",
       label: copy.statisticsMetricCost,
       detail: copy.statisticsCostHint,
-      value: formatCost(data.reportedCostUsd, locale),
+      value: formatCost(data.reportedCostUsd, locale, 2),
       icon: Coins,
     });
   if (hasEstimate)
@@ -47,7 +47,7 @@ export function StatisticsDashboard({
       key: "estimatedOpenaiCostUsd",
       label: copy.statisticsMetricOpenAiEstimate,
       detail: copy.statisticsOpenAiEstimateHint,
-      value: formatCost(estimatedCost, locale),
+      value: formatCost(estimatedCost, locale, 2),
       icon: Timer,
     });
   const activeMetric = metrics.find((item) => item.key === selected) ?? metrics[0];
@@ -116,11 +116,11 @@ export function StatisticsDashboard({
             </h2>
             <p className="text-xs text-muted-foreground">{activeMetric.detail}</p>
           </div>
-          {chartHasValues ? (
-            <CardContent className="px-2 pb-2 pt-2">
+          <CardContent className="h-48 px-2 py-2 @min-[38rem]:h-52">
+            {chartHasValues ? (
               <ChartContainer
                 config={chartConfig}
-                className="h-44 w-full aspect-auto @min-[38rem]:h-48"
+                className="h-full w-full aspect-auto"
                 role="img"
                 aria-label={`${activeMetric.label}, ${unit}, ${rangeDescription}`}
               >
@@ -137,7 +137,7 @@ export function StatisticsDashboard({
                     tickFormatter={(value: string) => formatDay(value, copy.dateLocale)}
                   />
                   <YAxis
-                    width={currencyMetric ? 65 : 36}
+                    width={65}
                     tick={{ fill: "var(--muted-foreground)" }}
                     tickLine={false}
                     axisLine={false}
@@ -168,12 +168,12 @@ export function StatisticsDashboard({
                   />
                 </BarChart>
               </ChartContainer>
-            </CardContent>
-          ) : (
-            <CardContent className="grid h-48 place-items-center px-6 text-center text-sm text-muted-foreground">
-              {copy.statisticsMetricEmpty}
-            </CardContent>
-          )}
+            ) : (
+              <div className="grid h-full place-items-center px-4 text-center text-sm text-muted-foreground">
+                {copy.statisticsMetricEmpty}
+              </div>
+            )}
+          </CardContent>
           <details className="border-t border-border px-4 py-2.5">
             <summary className="w-fit cursor-pointer text-xs font-medium text-muted-foreground outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
               {copy.statisticsChartData}
