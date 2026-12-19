@@ -212,8 +212,50 @@ function Get-VoxelyCacheFreeBytes {
     return ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($Cache.Target))).AvailableFreeSpace
 }
 
+function Test-VoxelyLocalVerificationCopy {
+    param([Parameter(Mandatory)][string]$RepoRoot)
+    $directory = [IO.DirectoryInfo]::new($RepoRoot).Parent
+    while ($null -ne $directory -and $null -ne $directory.Parent) {
+        if ($directory.Name -eq '.local' -and
+            (Test-Path -LiteralPath (Join-Path $directory.Parent.FullName 'scripts/rust-build-cache.ps1') -PathType Leaf)) {
+            return $true
+        }
+        $directory = $directory.Parent
+    }
+    return $false
+}
+
+function Clear-VoxelyVerificationBuildProducts {
+    param([Parameter(Mandatory)]$Cache, [Parameter(Mandatory)]$CargoLocks)
+    if ($CargoLocks.Target -ne $Cache.Target) { throw 'Cargo locks belong to another cache.' }
+    $tree = @(Get-VoxelyCacheTree -Cache $Cache -Path $Cache.Target)
+    foreach ($profile in @('debug', 'release')) {
+        if ((Join-Path $Cache.Target "$profile/.cargo-lock") -notin $CargoLocks.Paths) {
+            throw "Verification cleanup requires the $profile Cargo lock."
+        }
+    }
+    if (@($tree | Where-Object { $_.Name -eq '.cargo-lock' -and $_.FullName -notin $CargoLocks.Paths }).Count) {
+        throw 'An unlocked profile appeared during verification cleanup.'
+    }
+
+    $removed = 0L
+    $binaryExtensions = @('.rlib', '.rmeta', '.pdb', '.lib', '.exe', '.dll', '.a', '.o', '.obj', '.exp', '.res')
+    foreach ($file in $tree) {
+        if ($file.PSIsContainer -or $file.Extension -notin $binaryExtensions) { continue }
+        $relative = [IO.Path]::GetRelativePath($Cache.Target, $file.FullName).Replace('\', '/')
+        if ($relative -notmatch '^(debug|release)/(deps|build|incremental|examples)/') { continue }
+        if ($relative -match '/(bundle|nsis|msi|sandbox-runs)/' -or $file.BaseName -match 'setup|installer') { continue }
+        $bytes = $file.Length
+        Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
+        $removed += $bytes
+    }
+    if ($removed -gt 0) {
+        Write-Host ("Discarded verification binaries: {0:F2} GiB (file lengths)." -f ($removed / 1GB))
+    }
+}
+
 function Repair-VoxelyBuildCache {
-    param([Parameter(Mandatory)]$Cache, [switch]$BeforeBuild, [switch]$Full, [switch]$WaitForBuilders)
+    param([Parameter(Mandatory)]$Cache, [switch]$BeforeBuild, [switch]$Full, [switch]$WaitForBuilders, [switch]$DiscardBuildProducts)
     if (-not (Test-VoxelyBuildCacheSession -Cache $Cache)) { throw 'Cache maintenance requires the active managed-build lease.' }
     $cargoLocks = Enter-VoxelyCargoLocks -Cache $Cache -WaitForBuilders:$WaitForBuilders
     try {
@@ -226,14 +268,23 @@ function Repair-VoxelyBuildCache {
         foreach ($directory in @(Get-ChildItem -LiteralPath $Cache.Target -Directory -Force)) {
             if (Test-VoxelyTemporaryTargetName $directory.Name) { Remove-VoxelyCacheDirectory -Cache $Cache -Path $directory.FullName -CargoLocks $cargoLocks }
         }
-        foreach ($relative in @('debug/incremental', 'release/incremental')) { Remove-VoxelyCacheDirectory -Cache $Cache -Path (Join-Path $Cache.Target $relative) -CargoLocks $cargoLocks }
+        if (-not $DiscardBuildProducts) {
+            foreach ($relative in @('debug/incremental', 'release/incremental')) { Remove-VoxelyCacheDirectory -Cache $Cache -Path (Join-Path $Cache.Target $relative) -CargoLocks $cargoLocks }
+        }
         $bytes = Get-VoxelyCacheBytes -Cache $Cache
-        # Evict whole coherent profiles, never individual hashed dependency files.
-        foreach ($unit in @(@('debug'), @('release/deps', 'release/build', 'release/.fingerprint', 'release/incremental', 'release/examples'))) {
-            $needSpace = $BeforeBuild -and (Get-VoxelyCacheFreeBytes -Cache $Cache) -lt $Cache.ReserveBytes
-            if (-not $Full -and $bytes -le $Cache.BudgetBytes -and -not $needSpace) { break }
-            foreach ($relative in $unit) { Remove-VoxelyCacheDirectory -Cache $Cache -Path (Join-Path $Cache.Target $relative) -CargoLocks $cargoLocks }
-            $bytes = Get-VoxelyCacheBytes -Cache $Cache
+        if ($DiscardBuildProducts) {
+            if (-not $BeforeBuild -or $bytes -gt $Cache.BudgetBytes -or (Get-VoxelyCacheFreeBytes -Cache $Cache) -lt $Cache.ReserveBytes) {
+                Clear-VoxelyVerificationBuildProducts -Cache $Cache -CargoLocks $cargoLocks
+                $bytes = Get-VoxelyCacheBytes -Cache $Cache
+            }
+        } else {
+            # Keep reusable profiles coherent when pruning the regular cache.
+            foreach ($unit in @(@('debug'), @('release/deps', 'release/build', 'release/.fingerprint', 'release/incremental', 'release/examples'))) {
+                $needSpace = $BeforeBuild -and (Get-VoxelyCacheFreeBytes -Cache $Cache) -lt $Cache.ReserveBytes
+                if (-not $Full -and $bytes -le $Cache.BudgetBytes -and -not $needSpace) { break }
+                foreach ($relative in $unit) { Remove-VoxelyCacheDirectory -Cache $Cache -Path (Join-Path $Cache.Target $relative) -CargoLocks $cargoLocks }
+                $bytes = Get-VoxelyCacheBytes -Cache $Cache
+            }
         }
         Write-Host ("Cargo cache: {0:F2} GiB / {1:F0} GiB budget (file lengths; hardlinks counted conservatively)." -f ($bytes / 1GB), ($Cache.BudgetBytes / 1GB))
         if ($bytes -gt $Cache.BudgetBytes) { throw 'Cache budget exceeded by protected or unrecognized files; inspect manually. No unknown data was deleted.' }
@@ -266,7 +317,7 @@ function Test-VoxelyBuildCacheSession {
 }
 
 function Invoke-VoxelyBuildCache {
-    param([Parameter(Mandatory)][scriptblock]$Action, [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot), [switch]$Full)
+    param([Parameter(Mandatory)][scriptblock]$Action, [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot), [switch]$Full, [switch]$DiscardBuildProducts)
     $cache = Get-VoxelyBuildCache -RepoRoot $RepoRoot
     if (Test-VoxelyBuildCacheSession -Cache $cache) { & $Action $cache; return }
     if ($env:CARGO_TARGET_DIR -and [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) -ne $cache.Target) { throw 'Unset external CARGO_TARGET_DIR before a managed build.' }
@@ -281,6 +332,7 @@ function Invoke-VoxelyBuildCache {
     catch [IO.IOException] { throw 'Another managed build or cache cleanup owns this target. Wait for it to finish.' }
     $previousSession = $env:VOXELY_BUILD_CACHE_SESSION
     $previousTarget = $env:CARGO_TARGET_DIR
+    $previousIncremental = $env:CARGO_INCREMENTAL
     $failure = $null
     $recordPath = $null
     $recordCreated = $false
@@ -288,6 +340,7 @@ function Invoke-VoxelyBuildCache {
     try {
         $env:VOXELY_BUILD_CACHE_SESSION = [guid]::NewGuid().ToString('N')
         $env:CARGO_TARGET_DIR = $cache.Target
+        if ($DiscardBuildProducts) { $env:CARGO_INCREMENTAL = '0' }
         $record = @{ token = $env:VOXELY_BUILD_CACHE_SESSION; target = $cache.Target; pid = $PID; startTicks = (Get-Process -Id $PID).StartTime.ToUniversalTime().Ticks } | ConvertTo-Json -Compress
         $buffer = [Text.Encoding]::UTF8.GetBytes($record)
         $recordPath = Join-Path $cache.Target (".voxely-cache-session-$env:VOXELY_BUILD_CACHE_SESSION.json")
@@ -295,13 +348,13 @@ function Invoke-VoxelyBuildCache {
         $recordCreated = $true
         $recordStream.Write($buffer, 0, $buffer.Length)
         $recordStream.Flush($true)
-        Repair-VoxelyBuildCache -Cache $cache -BeforeBuild -Full:$Full
+        Repair-VoxelyBuildCache -Cache $cache -BeforeBuild -Full:$Full -DiscardBuildProducts:$DiscardBuildProducts
         & $Action $cache
     } catch { $failure = $_ }
     finally {
         try {
             if ($null -eq $failure) { Assert-VoxelyCacheIdle -Cache $cache -WaitForBuilders }
-            Repair-VoxelyBuildCache -Cache $cache -Full:$Full -WaitForBuilders:($null -eq $failure)
+            Repair-VoxelyBuildCache -Cache $cache -Full:$Full -WaitForBuilders:($null -eq $failure) -DiscardBuildProducts:$DiscardBuildProducts
         }
         catch {
             if ($null -ne $failure) { Write-Warning "Post-build cache cleanup failed: $($_.Exception.Message)" }
@@ -318,6 +371,7 @@ function Invoke-VoxelyBuildCache {
         finally {
             $env:VOXELY_BUILD_CACHE_SESSION = $previousSession
             $env:CARGO_TARGET_DIR = $previousTarget
+            if ($DiscardBuildProducts) { $env:CARGO_INCREMENTAL = $previousIncremental }
             $lease.Dispose()
         }
     }

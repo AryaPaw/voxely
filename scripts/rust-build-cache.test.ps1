@@ -121,6 +121,48 @@ try {
     Assert-Cache (Test-Path $unknown) 'Unknown data must remain'
     Assert-Cache ((Get-TemporaryArtifactCount $fixture 'llvm-cov*') -eq 0) 'Post-build temporary artifacts must be removed while Cargo lock scaffolds remain'
 
+    foreach ($failVerification in @($false, $true)) {
+        $fixture = New-CacheFixture
+        $existing = Write-CacheFixture $fixture 'debug/deps/previous.rlib'
+        $protectedFiles = @(
+            (Write-CacheFixture $fixture 'debug/build/fixture/out/bindings.rs')
+            (Write-CacheFixture $fixture 'debug/build/fixture/out/source.d')
+            (Write-CacheFixture $fixture 'debug/build/fixture/output')
+            (Write-CacheFixture $fixture 'release/build/fixture/build.log')
+            (Write-CacheFixture $fixture 'release/bundle/nsis/Voxely_0.5.2_x64-setup.exe')
+            (Write-CacheFixture $fixture 'debug/build/fixture/msi/product.exe')
+            (Write-CacheFixture $fixture 'debug/deps/copied-installer.exe')
+            (Write-CacheFixture $fixture 'release/voxely.exe')
+            (Write-CacheFixture $fixture 'sandbox-runs/smoke/voxely.exe')
+        )
+        $verifyAction = {
+            Assert-Cache ($env:CARGO_INCREMENTAL -eq '0') 'Disposable verification must disable incremental compilation'
+            Assert-Cache (Test-Path -LiteralPath $existing) 'Disposable builds may reuse compiled products during verification'
+            $null = Write-CacheFixture $fixture 'release/deps/new.dll'
+            if ($failVerification) { throw 'expected verification failure' }
+        }
+        $initialIncremental = $env:CARGO_INCREMENTAL
+        if ($failVerification) {
+            Expect-CacheFailure { Invoke-VoxelyBuildCache -RepoRoot $fixture -DiscardBuildProducts -Action $verifyAction } 'expected verification failure'
+        } else {
+            Invoke-VoxelyBuildCache -RepoRoot $fixture -DiscardBuildProducts -Action $verifyAction
+        }
+        Assert-Cache ($env:CARGO_INCREMENTAL -ceq $initialIncremental) 'Caller incremental setting must be restored'
+        Assert-Cache (-not (Test-Path -LiteralPath $existing)) 'Verification must discard previous disposable products on exit'
+        Assert-Cache (-not (Test-Path -LiteralPath (Join-Path $fixture 'src-tauri/target/release/deps/new.dll'))) 'Verification must discard newly compiled products on exit'
+        foreach ($protectedPath in $protectedFiles) {
+            Assert-Cache (Test-Path -LiteralPath $protectedPath) "Verification cleanup must keep $protectedPath"
+        }
+    }
+
+    $fixture = New-CacheFixture
+    $copyRoot = Join-Path $fixture '.local/sessions/verify-copy'
+    New-Item -ItemType Directory -Path $copyRoot -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $fixture 'scripts') | Out-Null
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'rust-build-cache.ps1') -Destination (Join-Path $fixture 'scripts')
+    Assert-Cache (Test-VoxelyLocalVerificationCopy -RepoRoot $copyRoot) 'Verification copies use disposable mode automatically'
+    Assert-Cache (-not (Test-VoxelyLocalVerificationCopy -RepoRoot $fixture)) 'The main checkout keeps its normal build cache'
+
     $fixture = New-CacheFixture
     $exe = Write-CacheFixture $fixture 'release/voxely.exe'
     $instrumented = Join-Path $fixture 'src-tauri/target/llvm-cov'
