@@ -27,6 +27,7 @@
     "allow-get-session-state",
     "allow-get-settings",
     "allow-save-settings",
+    "allow-inspect-text-replacement-regex",
     "allow-export-settings-file",
     "allow-read-settings-file",
     "allow-import-settings",

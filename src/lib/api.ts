@@ -92,6 +92,8 @@ export interface TextReplacementRule {
   from: string;
   to: string;
   caseSensitive: boolean;
+  regex?: string | null;
+  wordForms?: string[] | null;
 }
 
 export interface ReplacementGroup {
@@ -281,12 +283,21 @@ export type OverlaySnapshot = {
   limitReached?: boolean;
 };
 
+export type RegexInspection =
+  | { status: "valid"; matches: string[]; variants?: string[] }
+  | {
+      status: "invalid";
+      reason: "invalidLengthOrControl" | "invalidSyntaxOrComplexity" | "emptyMatch";
+    };
+
 export const api = {
   session: () => ipc<SessionState>("get_session_state"),
   overlaySnapshot: () => ipc<OverlaySnapshot>("get_overlay_snapshot"),
   settings: () => ipc<AppSettings>("get_settings"),
   runtimeInfo: () => ipc<RuntimeInfo>("get_runtime_info"),
   saveSettings: (settings: AppSettings) => ipc<AppSettings>("save_settings", { settings }),
+  inspectTextReplacementRegex: (pattern: string, caseSensitive: boolean, samples: string[]) =>
+    ipc<RegexInspection>("inspect_text_replacement_regex", { pattern, caseSensitive, samples }),
   exportSettingsFile: () => ipc<boolean>("export_settings_file"),
   readSettingsFile: () => ipc<string | null>("read_settings_file"),
   importSettings: (data: string) => ipc<AppSettings>("import_settings", { data }),

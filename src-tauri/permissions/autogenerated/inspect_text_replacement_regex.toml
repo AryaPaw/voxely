@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-inspect-text-replacement-regex"
+description = "Enables the inspect_text_replacement_regex command without any pre-configured scope."
+commands.allow = ["inspect_text_replacement_regex"]
+
+[[permission]]
+identifier = "deny-inspect-text-replacement-regex"
+description = "Denies the inspect_text_replacement_regex command without any pre-configured scope."
+commands.deny = ["inspect_text_replacement_regex"]

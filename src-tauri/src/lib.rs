@@ -149,6 +149,7 @@ fn run_app() -> i32 {
             overlay_pointer_matches,
             get_settings,
             save_settings,
+            inspect_text_replacement_regex,
             export_settings_file,
             read_settings_file,
             import_settings,

@@ -1,10 +1,15 @@
 use regex::{Regex, RegexBuilder};
+mod variants;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 const MAX_RULES: usize = 100;
 const MAX_ALTERNATIVES: usize = 7;
+const MAX_WORD_FORMS: usize = 32;
 const MAX_TERM_CHARS: usize = 200;
+const MAX_REGEX_SIZE: usize = 512 * 1024;
+const REGEX_TIME_BUDGET: Duration = Duration::from_secs(1);
 const MAX_REPLACED_TEXT_BYTES: usize = 16 * 1024 * 1024;
 const RUSSIAN_FORMAL_RULES: &str = include_str!("../../src/lib/text-replacement-presets.json");
 static WORD_CHARACTER: LazyLock<Regex> =
@@ -19,6 +24,10 @@ pub struct TextReplacementRule {
     pub to: String,
     #[serde(default)]
     pub case_sensitive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_forms: Option<Vec<String>>,
 }
 
 pub const FORMAL_PRESET: &str = "russian-formal";
@@ -206,10 +215,27 @@ impl TextReplacementSettings {
                 if rule.alternatives.len() > MAX_ALTERNATIVES {
                     return Err("text replacement rules must have at most 8 search variants");
                 }
-                if search_terms(rule).chain([rule.to.as_str()]).any(|term| {
-                    term.chars().count() > MAX_TERM_CHARS || term.chars().any(char::is_control)
+                if rule.word_forms.as_ref().is_some_and(|forms| {
+                    rule.regex.is_some()
+                        || forms.is_empty()
+                        || forms.len() > MAX_WORD_FORMS
+                        || forms.iter().any(|form| form.trim().is_empty())
                 }) {
+                    return Err(
+                        "word forms require 1-32 non-empty entries and cannot coexist with a regex",
+                    );
+                }
+                if search_terms(rule)
+                    .chain(rule.word_forms.iter().flatten().map(String::as_str))
+                    .chain([rule.to.as_str()])
+                    .any(|term| {
+                        term.chars().count() > MAX_TERM_CHARS || term.chars().any(char::is_control)
+                    })
+                {
                     return Err("text replacement terms must be at most 200 characters and contain no control characters");
+                }
+                if let Some(pattern) = &rule.regex {
+                    validate_rule_regex(pattern, rule.case_sensitive)?;
                 }
             }
         }
@@ -228,6 +254,7 @@ pub fn apply_text_replacements(mut text: String, settings: &TextReplacementSetti
     }
 
     let formal = TextReplacementSettings::russian_formal_rules();
+    let mut regex_time_left = REGEX_TIME_BUDGET;
     for rule in settings
         .groups
         .iter()
@@ -240,11 +267,14 @@ pub fn apply_text_replacements(mut text: String, settings: &TextReplacementSetti
             }
         })
     {
-        match replace_rule(&text, rule) {
+        match replace_rule(&text, rule, &mut regex_time_left) {
             RuleApplication::Unchanged => {}
             RuleApplication::Replaced(next) => text = next,
             RuleApplication::OutputLimitExceeded => {
                 tracing::warn!("text replacement rule skipped because it exceeds the size limit");
+            }
+            RuleApplication::RegexTimeExceeded => {
+                tracing::warn!("text replacement regex skipped because its time budget expired");
             }
         }
     }
@@ -255,14 +285,122 @@ enum RuleApplication {
     Unchanged,
     Replaced(String),
     OutputLimitExceeded,
+    RegexTimeExceeded,
 }
 
 fn search_terms(rule: &TextReplacementRule) -> impl Iterator<Item = &str> {
     std::iter::once(rule.from.as_str()).chain(rule.alternatives.iter().map(String::as_str))
 }
 
-fn replace_rule(text: &str, rule: &TextReplacementRule) -> RuleApplication {
-    let patterns: Vec<_> = search_terms(rule)
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RegexIssue {
+    InvalidLengthOrControl,
+    InvalidSyntaxOrComplexity,
+    EmptyMatch,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum RegexInspection {
+    Valid {
+        matches: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        variants: Option<Vec<String>>,
+    },
+    Invalid {
+        reason: RegexIssue,
+    },
+}
+
+fn compile_rule_regex(pattern: &str, case_sensitive: bool) -> Result<Regex, RegexIssue> {
+    if pattern.trim().is_empty()
+        || pattern.chars().count() > MAX_TERM_CHARS
+        || pattern.chars().any(char::is_control)
+    {
+        return Err(RegexIssue::InvalidLengthOrControl);
+    }
+    let regex = RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .size_limit(MAX_REGEX_SIZE)
+        .build()
+        .map_err(|_| RegexIssue::InvalidSyntaxOrComplexity)?;
+    if regex.is_match("") {
+        return Err(RegexIssue::EmptyMatch);
+    }
+    Ok(regex)
+}
+
+pub fn validate_rule_regex(pattern: &str, case_sensitive: bool) -> Result<(), &'static str> {
+    compile_rule_regex(pattern, case_sensitive)
+        .map(|_| ())
+        .map_err(|reason| match reason {
+            RegexIssue::InvalidLengthOrControl => {
+                "text replacement regex must contain 1-200 characters without control characters"
+            }
+            RegexIssue::InvalidSyntaxOrComplexity => {
+                "text replacement regex is invalid or too complex"
+            }
+            RegexIssue::EmptyMatch => "text replacement regex must not match an empty string",
+        })
+}
+
+pub fn inspect_regex(pattern: &str, case_sensitive: bool, samples: &[String]) -> RegexInspection {
+    let regex = match compile_rule_regex(pattern, case_sensitive) {
+        Ok(regex) => regex,
+        Err(reason) => return RegexInspection::Invalid { reason },
+    };
+    let mut matches = Vec::new();
+    'samples: for sample in samples.iter().take(1 + MAX_ALTERNATIVES) {
+        // The editor sends short terms. Skip oversized IPC inputs instead of
+        // truncating them, which would change the meaning of end anchors.
+        if sample.chars().take(MAX_TERM_CHARS + 1).count() > MAX_TERM_CHARS {
+            continue;
+        }
+        for matched in regex
+            .find_iter(sample)
+            .filter(|matched| !matched.is_empty())
+        {
+            let matched = matched.as_str();
+            if !matches.contains(&matched) {
+                matches.push(matched);
+                if matches.len() == 12 {
+                    break 'samples;
+                }
+            }
+        }
+    }
+    RegexInspection::Valid {
+        matches: matches.into_iter().map(str::to_owned).collect(),
+        variants: variants::whole_word_variants(pattern, &regex),
+    }
+}
+
+fn replace_rule(
+    text: &str,
+    rule: &TextReplacementRule,
+    regex_time_left: &mut Duration,
+) -> RuleApplication {
+    if let Some(pattern) = &rule.regex {
+        if regex_time_left.is_zero() {
+            return RuleApplication::RegexTimeExceeded;
+        }
+        let started = Instant::now();
+        let result = if let Ok(regex) = compile_rule_regex(pattern, rule.case_sensitive) {
+            replace_matches(text, &rule.to, regex.find_iter(text), || {
+                started.elapsed() >= *regex_time_left
+            })
+        } else {
+            tracing::warn!("invalid text replacement regex skipped");
+            RuleApplication::Unchanged
+        };
+        *regex_time_left = regex_time_left.saturating_sub(started.elapsed());
+        return result;
+    }
+    let active_forms = rule.word_forms.iter().flatten().map(String::as_str);
+    let plain_terms = search_terms(rule).filter(|_| rule.word_forms.is_none());
+    let patterns: Vec<_> = active_forms
+        .chain(plain_terms)
         .filter(|term| !term.trim().is_empty())
         .map(|term| {
             RegexBuilder::new(&regex::escape(term))
@@ -271,33 +409,46 @@ fn replace_rule(text: &str, rule: &TextReplacementRule) -> RuleApplication {
                 .expect("escaped text replacement pattern must compile")
         })
         .collect();
-    let mut projected_len = text.len();
-    let mut found_match = false;
-    for matched in rule_matches(&patterns, text) {
-        found_match = true;
-        let Some(next_len) = projected_len
-            .checked_sub(matched.len())
-            .and_then(|len| len.checked_add(rule.to.len()))
-        else {
-            return RuleApplication::OutputLimitExceeded;
-        };
-        projected_len = next_len;
-    }
-    if projected_len > MAX_REPLACED_TEXT_BYTES {
-        return RuleApplication::OutputLimitExceeded;
-    }
-    if !found_match {
-        return RuleApplication::Unchanged;
-    }
+    replace_matches(text, &rule.to, rule_matches(&patterns, text), || false)
+}
 
-    let mut result = String::with_capacity(projected_len);
+fn replace_matches<'a>(
+    text: &'a str,
+    replacement: &str,
+    mut matches: impl Iterator<Item = regex::Match<'a>>,
+    expired: impl Fn() -> bool,
+) -> RuleApplication {
+    let mut result = String::new();
     let mut copied_until = 0;
-    for matched in rule_matches(&patterns, text) {
-        result.push_str(&text[copied_until..matched.start()]);
-        result.push_str(&rule.to);
+    while !expired() {
+        let Some(matched) = matches.next() else {
+            break;
+        };
+        if expired() {
+            return RuleApplication::RegexTimeExceeded;
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        let unchanged = &text[copied_until..matched.start()];
+        if result.len() + unchanged.len() + replacement.len() > MAX_REPLACED_TEXT_BYTES {
+            return RuleApplication::OutputLimitExceeded;
+        }
+        result.push_str(unchanged);
+        result.push_str(replacement);
         copied_until = matched.end();
     }
-    result.push_str(&text[copied_until..]);
+    if expired() {
+        return RuleApplication::RegexTimeExceeded;
+    }
+    if copied_until == 0 {
+        return RuleApplication::Unchanged;
+    }
+    let trailing = &text[copied_until..];
+    if result.len() + trailing.len() > MAX_REPLACED_TEXT_BYTES {
+        return RuleApplication::OutputLimitExceeded;
+    }
+    result.push_str(trailing);
     RuleApplication::Replaced(result)
 }
 
@@ -368,6 +519,8 @@ mod tests {
             alternatives: Vec::new(),
             to: to.into(),
             case_sensitive,
+            regex: None,
+            word_forms: None,
         }
     }
 
@@ -439,6 +592,59 @@ mod tests {
     }
 
     #[test]
+    fn saved_word_forms_are_the_complete_search_list_and_match_whole_words() {
+        let mut word_forms = rule("флексбокс", "flexbox", false);
+        word_forms.alternatives = vec!["флексбоксами".into()];
+        word_forms.word_forms = Some(
+            [
+                "флексбокса",
+                "флексбоксу",
+                "флексбоксом",
+                "флексбоксе",
+                "флексбоксы",
+                "флексбоксов",
+                "флексбоксам",
+                "флексбоксах",
+                "UI-китом",
+                "C++",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        );
+        let mut config = settings(vec![word_forms]);
+        config.groups.push(ReplacementGroup::system(false));
+        let serialized = serde_json::to_string(&config).unwrap();
+        let restored: TextReplacementSettings = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(restored, config);
+        restored.validate().unwrap();
+        assert_eq!(
+            apply_text_replacements(
+                "из ФЛЕКСБОКСА, с флексбоксом, о флексбоксах, UI-китом и C++; флексбокс, флексбоксами, суперфлексбоксу".into(),
+                &restored,
+            ),
+            "из flexbox, с flexbox, о flexbox, flexbox и flexbox; флексбокс, флексбоксами, суперфлексбоксу"
+        );
+    }
+
+    #[test]
+    fn word_forms_reject_invalid_entries_and_an_ambiguous_search_mode() {
+        let mut invalid = rule("one", "replacement", false);
+        for forms in [
+            vec![],
+            vec![" ".into()],
+            vec!["a".into(); MAX_WORD_FORMS + 1],
+            vec!["line\nbreak".into()],
+        ] {
+            invalid.word_forms = Some(forms);
+            assert!(settings(vec![invalid.clone()]).validate().is_err());
+        }
+        invalid.word_forms = Some(vec!["one".into()]);
+        invalid.regex = Some("one".into());
+        assert!(settings(vec![invalid]).validate().is_err());
+    }
+
+    #[test]
     fn patterns_and_replacement_values_are_literal() {
         let config = settings(vec![rule("C++", "$1\\api", true)]);
         assert_eq!(
@@ -450,6 +656,80 @@ mod tests {
             apply_text_replacements("[test] test".into(), &config),
             "$name test"
         );
+    }
+
+    #[test]
+    fn regex_rules_round_trip_and_keep_literal_search_as_a_fallback() {
+        let literal = TextReplacementRule {
+            alternatives: vec!["Фигму".into(), "Фигме".into()],
+            ..rule("Фигма", "$1 Figma", false)
+        };
+        let pattern = TextReplacementRule {
+            regex: Some(r"\bфигм[ауе]\b".into()),
+            ..literal.clone()
+        };
+        let config = settings(vec![pattern]);
+        config.validate().unwrap();
+        let mut restored: TextReplacementSettings =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        let input = "ФИГМА, фигму; фигме. Фигмой, фигматоз, _фигма, фигма2";
+        assert_eq!(
+            apply_text_replacements(input.into(), &restored),
+            "$1 Figma, $1 Figma; $1 Figma. Фигмой, фигматоз, _фигма, фигма2"
+        );
+        restored.custom_rules_mut()[0].case_sensitive = true;
+        assert_eq!(
+            apply_text_replacements("ФИГМА фигму".into(), &restored),
+            "ФИГМА $1 Figma"
+        );
+        restored.custom_rules_mut()[0].regex = None;
+        restored.custom_rules_mut()[0].case_sensitive = false;
+        assert_eq!(restored.custom_rules(), &[literal]);
+    }
+
+    #[test]
+    fn regex_validation_rejects_bad_patterns_and_engine_ignores_zero_width() {
+        for pattern in ["[", " ", "a*", "a{99999999}", "a\nb"] {
+            assert!(validate_rule_regex(pattern, false).is_err(), "{pattern}");
+        }
+        let config = settings(vec![TextReplacementRule {
+            regex: Some(r"\+|\b".into()),
+            ..rule("unused", "x", false)
+        }]);
+        config.validate().unwrap();
+        assert_eq!(
+            apply_text_replacements("a ++ b+".into(), &config),
+            "a xx bx"
+        );
+    }
+
+    #[test]
+    fn exhausted_regex_budget_skips_the_rule_and_keeps_literal_replacements_available() {
+        let pattern = TextReplacementRule {
+            regex: Some(r"(?s:.*z)|a".into()),
+            ..rule("unused", "x", false)
+        };
+        let mut exhausted = Duration::ZERO;
+        assert!(matches!(
+            replace_rule("aaaa", &pattern, &mut exhausted),
+            RuleApplication::RegexTimeExceeded
+        ));
+        let literal = rule("aaaa", "kept", false);
+        assert!(matches!(
+            replace_rule("aaaa", &literal, &mut exhausted),
+            RuleApplication::Replaced(result) if result == "kept"
+        ));
+
+        let matches = compile_rule_regex("a", false).unwrap();
+        let remaining_checks = std::cell::Cell::new(2usize);
+        assert!(matches!(
+            replace_matches("aa", "x", matches.find_iter("aa"), || {
+                let checks = remaining_checks.get();
+                remaining_checks.set(checks.saturating_sub(1));
+                checks == 0
+            }),
+            RuleApplication::RegexTimeExceeded
+        ));
     }
 
     #[test]

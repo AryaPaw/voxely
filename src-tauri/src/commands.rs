@@ -59,6 +59,15 @@ pub fn save_settings(
 }
 
 #[tauri::command]
+pub fn inspect_text_replacement_regex(
+    pattern: String,
+    case_sensitive: bool,
+    samples: Vec<String>,
+) -> crate::text_replacements::RegexInspection {
+    crate::text_replacements::inspect_regex(&pattern, case_sensitive, &samples)
+}
+
+#[tauri::command]
 pub async fn export_settings_file(
     app: AppHandle,
     ctx: State<'_, Arc<AppContext>>,
@@ -1576,6 +1585,48 @@ mod tests {
                 invoke_key: tauri::test::INVOKE_KEY.to_string(),
             },
         )
+    }
+
+    #[test]
+    fn regex_inspection_ipc_uses_production_permissions_and_rust_matches() {
+        let app = tauri::test::mock_builder()
+            .invoke_handler(tauri::generate_handler![inspect_text_replacement_regex])
+            .build(tauri::generate_context!())
+            .unwrap();
+        let main = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let overlay = tauri::WebviewWindowBuilder::new(&app, "overlay", Default::default())
+            .build()
+            .unwrap();
+        let inspect = |pattern: &str, case_sensitive, samples: &[&str]| {
+            invoke_command(
+                &main,
+                "inspect_text_replacement_regex",
+                serde_json::json!({ "pattern": pattern, "caseSensitive": case_sensitive, "samples": samples }),
+            )
+            .unwrap()
+            .deserialize::<serde_json::Value>()
+            .unwrap()
+        };
+        assert_eq!(
+            inspect(r"\bvers[ea]l\b", false, &["Versel, VERSAL, Versell"]),
+            serde_json::json!({"status":"valid", "matches":["Versel", "VERSAL"], "variants":["versel", "versal"]}),
+        );
+        assert_eq!(
+            inspect(r"\benfi?eld\b", true, &["enfeld enfield Enfield"]),
+            serde_json::json!({"status":"valid", "matches":["enfeld", "enfield"], "variants":["enfield", "enfeld"]}),
+        );
+        assert_eq!(
+            inspect("a?", false, &["a"]),
+            serde_json::json!({"status":"invalid", "reason":"emptyMatch"}),
+        );
+        assert!(invoke_command(
+            &overlay,
+            "inspect_text_replacement_regex",
+            serde_json::json!({"pattern":r"\bvers[ea]l\b","caseSensitive":false,"samples":[]}),
+        )
+        .is_err());
     }
 
     #[test]
