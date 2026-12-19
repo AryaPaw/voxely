@@ -13,7 +13,7 @@ import {
   Settings as SettingsIcon,
   Trash2,
 } from "lucide-react";
-import { api, type Recording } from "../../../lib/api";
+import { api, type Recording, type TranscriptionProvider } from "../../../lib/api";
 import { reportError } from "../../../lib/system-notify";
 import { formatInvokeError, localizedError, type Messages } from "../../../lib/i18n";
 import { formatDuration, formatTime } from "../../../lib/utils";
@@ -36,6 +36,8 @@ import { SECTION_ICONS, sectionLabel } from "../sectionNav";
 
 export function HistoryPane({
   items,
+  retryProvider,
+  providerSaving,
   query,
   hasMore = false,
   recovered = false,
@@ -52,6 +54,8 @@ export function HistoryPane({
   copy,
 }: {
   items: Recording[];
+  retryProvider?: TranscriptionProvider;
+  providerSaving?: boolean;
   query: string;
   hasMore?: boolean;
   recovered?: boolean;
@@ -154,6 +158,8 @@ export function HistoryPane({
             items.map((item) => (
               <HistoryCard
                 key={item.id}
+                retryProvider={retryProvider}
+                providerSaving={providerSaving}
                 item={item}
                 copy={copy}
                 detailsOpen={detailsId === item.id}
@@ -182,12 +188,16 @@ export function HistoryPane({
 
 export function HistoryCard({
   item,
+  retryProvider = "openrouter",
+  providerSaving = false,
   copy,
   detailsOpen,
   onToggleDetails,
   onRefresh,
 }: {
   item: Recording;
+  retryProvider?: TranscriptionProvider;
+  providerSaving?: boolean;
   copy: Messages;
   detailsOpen: boolean;
   onToggleDetails: () => void;
@@ -349,32 +359,12 @@ export function HistoryCard({
     else setLoadAudio(true);
   }
 
-  async function retryTranscription() {
-    if (retrying || processing) {
-      return;
-    }
+  async function retryTranscription(reprocess = false) {
+    if (busy || providerSaving || (reprocess && !item.rawAudioPath)) return;
     setRetrying(true);
     try {
-      await api.retry(item.id);
-    } catch (error) {
-      reportError(formatInvokeError(error, copy));
-    } finally {
-      setRetrying(false);
-      try {
-        await onRefresh();
-      } catch (error) {
-        reportError(formatInvokeError(error, copy));
-      }
-    }
-  }
-
-  async function reprocessOriginal() {
-    if (retrying || processing || !item.rawAudioPath) {
-      return;
-    }
-    setRetrying(true);
-    try {
-      await api.manualReprocess(item.id);
+      if (reprocess) await api.manualReprocess(item.id, retryProvider);
+      else await api.retry(item.id, retryProvider);
     } catch (error) {
       reportError(formatInvokeError(error, copy));
     } finally {
@@ -403,6 +393,14 @@ export function HistoryCard({
       : item.provider === "openrouter"
         ? "OpenRouter"
         : item.provider;
+  const destination = retryProvider === "openai" ? copy.openAiDirect : "OpenRouter";
+  const switching = item.provider !== retryProvider;
+  const retryLabel = switching
+    ? copy.retryWithProvider.replace("{provider}", destination)
+    : copy.retry;
+  const reprocessLabel = switching
+    ? copy.reprocessWithProvider.replace("{provider}", destination)
+    : copy.reprocessOriginal;
 
   return (
     <article className="history-card">
@@ -418,6 +416,9 @@ export function HistoryCard({
               </span>
               {providerName}
             </>
+          )}
+          {switching && canRetry && !busy && (item.transcript || !failed) && (
+            <span className="block text-foreground">{retryLabel}</span>
           )}
         </div>
         <div className="flex shrink-0 items-center gap-1">
@@ -468,8 +469,9 @@ export function HistoryCard({
                 type="button"
                 size="icon"
                 variant="ghost"
-                aria-label={copy.retry}
-                disabled={busy}
+                aria-label={retryLabel}
+                title={retryLabel}
+                disabled={providerSaving}
                 onClick={() => void retryTranscription()}
               >
                 <RotateCcw className={`h-4 w-4 text-primary-text${busy ? " history-spin" : ""}`} />
@@ -479,9 +481,10 @@ export function HistoryCard({
                   type="button"
                   size="icon"
                   variant="ghost"
-                  aria-label={copy.reprocessOriginal}
-                  disabled={busy}
-                  onClick={() => void reprocessOriginal()}
+                  aria-label={reprocessLabel}
+                  title={reprocessLabel}
+                  disabled={providerSaving}
+                  onClick={() => void retryTranscription(true)}
                 >
                   <SlidersHorizontal className="h-4 w-4 text-primary-text" />
                 </Button>
@@ -539,10 +542,10 @@ export function HistoryCard({
                 <button
                   type="button"
                   className="text-primary-text underline-offset-2 hover:underline"
-                  disabled={busy}
+                  disabled={busy || providerSaving}
                   onClick={() => void retryTranscription()}
                 >
-                  {copy.retry}
+                  {retryLabel}
                 </button>
               </>
             ) : null}

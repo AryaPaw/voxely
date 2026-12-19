@@ -334,8 +334,10 @@ export const api = {
   cancelOverlay: (generation: number, epoch: number) =>
     ipc<void>("cancel_overlay_dictation", { generation, epoch }),
   setHotkeyCapture: (capturing: boolean) => ipc<void>("set_hotkey_capture", { capturing }),
-  retry: (id: string) => ipc<Recording>("retry_recording", { id }),
-  manualReprocess: (recordingId: string) => ipc<Recording>("manual_reprocess", { recordingId }),
+  retry: (id: string, provider: TranscriptionProvider) =>
+    ipc<Recording>("retry_recording", { id, provider }),
+  manualReprocess: (recordingId: string, provider: TranscriptionProvider) =>
+    ipc<Recording>("manual_reprocess", { recordingId, provider }),
   cancelRetry: (id: string) => ipc<void>("cancel_history_retry", { id }),
   openLogs: () => ipc<void>("open_logs"),
   openSettingsDir: () => ipc<void>("open_settings_dir"),

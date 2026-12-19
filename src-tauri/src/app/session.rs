@@ -3526,24 +3526,11 @@ pub fn devices() -> Result<Vec<crate::audio::devices::InputDeviceInfo>, AppError
     list_input_devices().map_err(|_| AppError::MicrophoneUnavailable)
 }
 
-pub async fn manual_retry(
-    app: AppHandle,
-    recording_id: String,
-) -> Result<crate::history::repository::Recording, AppError> {
-    manual_history_transcription(app, recording_id, false).await
-}
-
-pub async fn manual_reprocess(
-    app: AppHandle,
-    recording_id: String,
-) -> Result<crate::history::repository::Recording, AppError> {
-    manual_history_transcription(app, recording_id, true).await
-}
-
-async fn manual_history_transcription(
+pub async fn manual_history_transcription(
     app: AppHandle,
     recording_id: String,
     reprocess_original: bool,
+    provider: TranscriptionProvider,
 ) -> Result<crate::history::repository::Recording, AppError> {
     let ctx = app.state::<Arc<AppContext>>();
     {
@@ -3559,7 +3546,7 @@ async fn manual_history_transcription(
     let result = run_reserved_history_retry(
         &ctx,
         &recording_id,
-        manual_retry_inner(&app, &recording_id, reprocess_original),
+        manual_retry_inner(&app, &recording_id, reprocess_original, provider),
     )
     .await;
     schedule_deferred_shutdown_exit(&app, &ctx);
@@ -3584,6 +3571,7 @@ async fn manual_retry_inner(
     app: &AppHandle,
     recording_id: &str,
     reprocess_original: bool,
+    provider: TranscriptionProvider,
 ) -> Result<crate::history::repository::Recording, AppError> {
     let ctx = app.state::<Arc<AppContext>>();
     let rx = register_history_retry(&ctx, recording_id)?;
@@ -3598,7 +3586,7 @@ async fn manual_retry_inner(
     if !can_retry_from_history(&rec) {
         return Err(AppError::StorageFailed("audio missing".into()));
     }
-    let provider = TranscriptionProvider::from_recording(&rec.provider)?;
+    let retry_model = prepare_history_retry(&mut rec, &settings, provider)?;
     let mut staged_processed = None;
     let processed_path = if reprocess_original {
         let raw_path = crate::history::retention::resolve_recording_audio(
@@ -3700,7 +3688,10 @@ async fn manual_retry_inner(
         }
         return Err(AppError::Cancelled);
     }
-    rec.model = provider.model(&settings.model).into();
+    let started_at = chrono::Utc::now();
+    if rec.transcript.is_none() {
+        rec.request_started_at = Some(started_at);
+    }
     if let Err(err) = persist_retry_processing(ctx.inner(), &mut rec) {
         remove_capture_artifacts(&stt_path);
         if let Some(path) = staged_processed.as_deref() {
@@ -3715,7 +3706,7 @@ async fn manual_retry_inner(
         recording_id,
         provider,
         &key,
-        &rec.model,
+        retry_model,
         language,
         &stt_path,
         settings.retry.to_policy(),
@@ -3732,6 +3723,9 @@ async fn manual_retry_inner(
     };
     let failure = match transcribed {
         Ok(success) => {
+            rec.provider = provider.id().into();
+            rec.model = retry_model.into();
+            rec.request_started_at = Some(started_at);
             rec.status = RecordingStatus::Completed;
             rec.transcript = Some(crate::text_replacements::apply_text_replacements(
                 success.text,
@@ -3853,6 +3847,32 @@ fn preserve_capture_truncation_notice(code: Option<&str>, message: Option<&str>)
         || message.contains("maximum recording size")
 }
 
+fn prepare_history_retry<'a>(
+    recording: &mut crate::history::repository::Recording,
+    settings: &'a AppSettings,
+    provider: TranscriptionProvider,
+) -> Result<&'a str, AppError> {
+    // The destination shown when the user clicked must still be the saved selection.
+    if settings.transcription_provider != provider {
+        return Err(AppError::RequestValidationFailed(
+            "transcription provider changed".into(),
+        ));
+    }
+    let model = provider.model(&settings.model);
+    // Keep an existing transcript and its provenance together until a new
+    // result replaces them. Each attempt is billed against the request model.
+    if recording.transcript.is_none() {
+        recording.provider = provider.id().into();
+        recording.model = model.into();
+        recording.cost = None;
+        recording.usage_json = None;
+        recording.latency_ms = None;
+        recording.generation_id = None;
+        recording.completed_at = None;
+    }
+    Ok(model)
+}
+
 fn persist_retry_processing(
     ctx: &AppContext,
     recording: &mut crate::history::repository::Recording,
@@ -3875,12 +3895,11 @@ fn restore_cancelled_retry(
     staged_processed: Option<&Path>,
 ) -> Result<(), AppError> {
     let history = ctx.history.lock();
-    let Some(mut rec) = history.get(recording_id)? else {
+    let Some(current) = history.get(recording_id)? else {
         return Ok(());
     };
-    rec.status = original.status.clone();
-    rec.model = original.model.clone();
-    rec.processed_audio_path = original.processed_audio_path.clone();
+    let mut rec = original.clone();
+    rec.attempt_count = rec.attempt_count.max(current.attempt_count);
     rec.updated_at = chrono::Utc::now();
     history.update(&rec)?;
     drop(history);
@@ -7471,11 +7490,45 @@ mod tests {
     }
 
     #[test]
+    fn history_retry_uses_the_confirmed_provider_in_both_directions() {
+        use TranscriptionProvider::{OpenAi, OpenRouter};
+        for (previous, selected) in [(OpenAi, OpenRouter), (OpenRouter, OpenAi)] {
+            let settings = AppSettings {
+                transcription_provider: selected,
+                model: "vendor/current".into(),
+                ..AppSettings::default()
+            };
+            let mut rec = new_recording(previous.model("vendor/old").into());
+            rec.provider = previous.id().into();
+            rec.status = RecordingStatus::Failed;
+            rec.cost = Some(0.5);
+            rec.usage_json = Some("{}".into());
+            assert!(prepare_history_retry(&mut rec, &settings, previous).is_err());
+            assert_eq!(rec.provider, previous.id());
+            let mut retained = rec.clone();
+            retained.transcript = Some("previous result".into());
+            let request_model = prepare_history_retry(&mut retained, &settings, selected).unwrap();
+            assert_eq!(request_model, selected.model("vendor/current"));
+            assert_eq!(retained.provider, previous.id());
+            assert_eq!(retained.model, rec.model);
+            assert_eq!(retained.cost, rec.cost);
+            assert_eq!(retained.usage_json, rec.usage_json);
+            prepare_history_retry(&mut rec, &settings, selected).unwrap();
+            assert_eq!(rec.provider, selected.id());
+            assert_eq!(rec.model, selected.model("vendor/current"));
+            assert_eq!(rec.cost, None);
+            assert_eq!(rec.usage_json, None);
+        }
+    }
+
+    #[test]
     fn retry_cancellation_restores_original_status_and_keeps_started_attempt() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = AppContext::initialize(dir.path().to_path_buf()).unwrap();
         let mut rec = new_recording("vendor/first-model".into());
         rec.status = RecordingStatus::Completed;
+        rec.cost = Some(0.2);
+        rec.usage_json = Some("{}".into());
         rec.transcript = Some("previous transcript".into());
         rec.attempt_count = 1;
         rec.processed_audio_path = Some("recording.processed.wav".into());
@@ -7500,7 +7553,10 @@ mod tests {
 
         let mut in_progress = ctx.history.lock().get(&rec.id).unwrap().unwrap();
         in_progress.status = RecordingStatus::Processing;
+        in_progress.provider = "openai".into();
         in_progress.model = "vendor/reprocess-model".into();
+        in_progress.cost = None;
+        in_progress.usage_json = None;
         in_progress.processed_audio_path = Some("recording.processed-staged.wav".into());
         ctx.history.lock().update(&in_progress).unwrap();
         let staged_processed = dir.path().join("recording.processed-staged.wav");
@@ -7528,6 +7584,9 @@ mod tests {
         let kept = ctx.history.lock().get(&rec.id).unwrap().unwrap();
         assert_eq!(kept.status, RecordingStatus::Completed);
         assert_eq!(kept.model, "vendor/first-model");
+        assert_eq!(kept.provider, rec.provider);
+        assert_eq!(kept.cost, Some(0.2));
+        assert_eq!(kept.usage_json, rec.usage_json);
         assert_eq!(
             kept.processed_audio_path.as_deref(),
             Some("recording.processed.wav")

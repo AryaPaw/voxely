@@ -49,6 +49,42 @@ function recording(patch: Partial<Recording> = {}): Recording {
 }
 
 describe("HistoryPane", () => {
+  it.each([
+    ["openai", "openrouter", "OpenRouter", "retry_recording"],
+    ["openrouter", "openai", "OpenAI direct", "manual_reprocess"],
+  ] as const)(
+    "retries a failed %s recording via %s only after settings are saved",
+    async (previous, selected, name, command) => {
+      const props = {
+        item: recording({
+          provider: previous,
+          status: "failed",
+          transcript: null,
+          lastErrorCode: "RateLimited",
+        }),
+        copy: messagesFor("en"),
+        detailsOpen: false,
+        onToggleDetails: vi.fn(),
+        onRefresh: vi.fn(async () => undefined),
+        retryProvider: selected,
+      };
+      const { rerender } = render(<HistoryCard {...props} providerSaving />);
+      const label = command === "retry_recording" ? "Retry with " + name : "Reprocess with " + name;
+      expect(
+        screen
+          .getAllByRole("button", { name: label })
+          .every((button) => button.hasAttribute("disabled")),
+      ).toBe(true);
+      rerender(<HistoryCard {...props} />);
+      fireEvent.click(screen.getAllByRole("button", { name: label })[0]);
+      await waitFor(() => expect(props.onRefresh).toHaveBeenCalledOnce());
+      expect(invoke).toHaveBeenCalledWith(command, {
+        [command === "retry_recording" ? "id" : "recordingId"]: "1",
+        provider: selected,
+      });
+    },
+  );
+
   it("announces preview loading without presenting a zero duration or remounting the card", async () => {
     let finishPreview!: (bytes: ArrayBuffer) => void;
     vi.mocked(invoke).mockImplementation((command: string) =>
@@ -521,7 +557,10 @@ describe("HistoryPane", () => {
     expect(screen.getByText(/Reprocessing uses the saved original/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Reprocess original" }));
     await waitFor(() => {
-      expect(invoke).toHaveBeenCalledWith("manual_reprocess", { recordingId: "1" });
+      expect(invoke).toHaveBeenCalledWith("manual_reprocess", {
+        recordingId: "1",
+        provider: "openrouter",
+      });
       expect(onRefresh).toHaveBeenCalled();
     });
 
@@ -537,7 +576,9 @@ describe("HistoryPane", () => {
     expect(screen.queryByRole("button", { name: "Reprocess original" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Retry transcription" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Retry transcription" }));
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("retry_recording", { id: "1" }));
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("retry_recording", { id: "1", provider: "openrouter" }),
+    );
   });
 
   it("shows interrupted as retryable, not processing", () => {

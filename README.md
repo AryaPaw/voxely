@@ -120,7 +120,7 @@ The chart and model breakdown further down the same page:
 
 - Each provider's API key stays in a separate Windows Credential Manager entry. Settings exports exclude credentials.
 - History and audio are stored locally in `%APPDATA%\Voxely`. Configure retention and storage limits in **Storage and data**.
-- New recordings go to the provider selected when recording starts. Retries use the provider shown on the history entry. Compare sends audio through OpenRouter.
+- New recordings and their automatic retries use the provider selected when recording starts. Manual retries and reprocessing in History use the currently selected provider. Compare sends audio through OpenRouter.
 - Statistics are stored separately for up to 90 days and contain metadata without transcripts, audio, or file paths. Automatic history cleanup doesn't remove these metrics early. Manually deleting a dictation removes its metrics; clearing all history also clears statistics.
 
 Read more: [Security](docs/SECURITY.md), [OpenRouter](docs/OPENROUTER.md), [Diagnostics](docs/DIAGNOSTICS.md).

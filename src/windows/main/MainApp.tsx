@@ -462,6 +462,8 @@ export function MainApp() {
         {section === "history" ? (
           <HistoryPane
             items={filtered}
+            retryProvider={confirmedProvider}
+            providerSaving={(settings.transcriptionProvider ?? "openrouter") !== confirmedProvider}
             query={query}
             hasMore={historyHasMore}
             historyError={historyError}

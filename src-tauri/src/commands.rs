@@ -1131,13 +1131,21 @@ pub fn set_hotkey_capture(app: AppHandle, capturing: bool) -> Result<(), AppErro
 }
 
 #[tauri::command]
-pub async fn retry_recording(app: AppHandle, id: String) -> Result<Recording, AppError> {
-    crate::app::session::manual_retry(app, id).await
+pub async fn retry_recording(
+    app: AppHandle,
+    id: String,
+    provider: TranscriptionProvider,
+) -> Result<Recording, AppError> {
+    crate::app::session::manual_history_transcription(app, id, false, provider).await
 }
 
 #[tauri::command]
-pub async fn manual_reprocess(app: AppHandle, recording_id: String) -> Result<Recording, AppError> {
-    crate::app::session::manual_reprocess(app, recording_id).await
+pub async fn manual_reprocess(
+    app: AppHandle,
+    recording_id: String,
+    provider: TranscriptionProvider,
+) -> Result<Recording, AppError> {
+    crate::app::session::manual_history_transcription(app, recording_id, true, provider).await
 }
 
 #[tauri::command]
