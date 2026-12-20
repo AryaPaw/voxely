@@ -32,7 +32,8 @@ export default defineConfig({
     },
   },
   test: {
-    maxWorkers: 8,
+    // The full 100-rule editor competes with other jsdom workers on CI runners.
+    maxWorkers: process.env.CI ? 1 : 4,
     include: ["src/**/*.test.{ts,tsx}", "scripts/**/*.test.{ts,tsx}"],
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],

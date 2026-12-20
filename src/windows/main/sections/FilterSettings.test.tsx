@@ -476,16 +476,22 @@ describe("compact replacement editor", () => {
       caseSensitive: false,
     }));
     render(<ReplacementHarness initial={initial} />);
-    const buttons = screen.getAllByText("Add rule");
+    const addButtons = () => screen.getAllByText("Add rule", { selector: "button" });
+    const buttons = addButtons();
     expect(buttons).toHaveLength(2);
     expect(
       screen.getByRole("list").compareDocumentPosition(buttons[1]) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
     fireEvent.click(buttons[1]);
-    expect(screen.getByRole("list").children).toHaveLength(100);
-    expect(screen.getByLabelText("Find 100")).toHaveValue("");
-    for (const button of screen.getAllByText("Add rule")) expect(button).toBeDisabled();
+    const list = screen.getByRole("list");
+    expect(list.children).toHaveLength(100);
+    const field = screen.getByLabelText("Find 100");
+    expect(list.children[99]).toContainElement(field);
+    expect(field).toHaveValue("");
+    const disabled = addButtons();
+    expect(disabled).toHaveLength(2);
+    for (const button of disabled) expect(button).toBeDisabled();
   });
   it("confirms variant deletion and keeps the other variant's field", async () => {
     const initial = settings();
