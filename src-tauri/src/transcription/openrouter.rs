@@ -337,6 +337,7 @@ pub(crate) async fn transcribe_provider_file_with_progress(
                     "stt attempt"
                 );
                 let started = Instant::now();
+                let mut executing = false;
                 let outcome = tokio::select! {
                     biased;
                     _ = cancelled(&mut cancel) => None,
@@ -350,9 +351,13 @@ pub(crate) async fn transcribe_provider_file_with_progress(
                         path,
                         policy.connect_timeout,
                         timeout,
+                        &mut executing,
                     ) => Some(result),
                 };
                 match outcome {
+                    // Cancellation during WAV loading or the progress callback
+                    // has no provider attempt to include in usage statistics.
+                    None if !executing => return Err(AppError::Cancelled),
                     None => {
                         on_progress(SttProgress::Finished {
                             attempt,
@@ -471,6 +476,7 @@ async fn one_attempt(
     path: &Path,
     connect_timeout: Duration,
     timeout: Duration,
+    executing: &mut bool,
 ) -> Result<TranscriptionSuccess, ClassifiedError> {
     let file_name = path
         .file_name()
@@ -516,6 +522,7 @@ async fn one_attempt(
         request_timeout_ms = timeout.as_millis() as u64,
         "stt http execute"
     );
+    *executing = true;
     let response = client.execute(request).await.map_err(|e| {
         let classified = classify_reqwest(&e);
         tracing::info!(
@@ -549,7 +556,18 @@ async fn one_attempt(
     .await
     {
         Ok(bytes) => bytes,
-        Err(ResponseBodyError::Transport(error)) => return Err(classify_reqwest(&error)),
+        Err(ResponseBodyError::Transport(_)) if !successful => {
+            // Headers already establish whether a retry is allowed and when.
+            return Err(classify_http_status(status, retry_after));
+        }
+        Err(ResponseBodyError::Transport(error)) => {
+            // Response::chunk failed before the complete payload arrived. This
+            // is a broken stream, unlike a complete but malformed JSON response.
+            let mut failure = classify_reqwest(&error);
+            failure.http_status = Some(status);
+            failure.class = RetryClass::Retryable;
+            return Err(failure);
+        }
         Err(ResponseBodyError::TooLarge) if !successful => {
             return Err(classify_http(status, retry_after, ""));
         }
@@ -822,6 +840,7 @@ mod tests {
             &wav_fixture(dir.path()),
             Duration::from_secs(2),
             Duration::from_secs(2),
+            &mut false,
         )
         .await
         .unwrap_err();
@@ -1353,6 +1372,7 @@ mod tests {
                 &path,
                 Duration::from_secs(1),
                 Duration::from_secs(1),
+                &mut false,
             )
             .await
             .err()
@@ -1428,6 +1448,150 @@ mod tests {
         (format!("http://{address}"), task, received)
     }
 
+    async fn accept_upload(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+        use tokio::io::AsyncReadExt;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = vec![0; 16 * 1024];
+        let mut read = 0;
+        loop {
+            let n = socket.read(&mut request[read..]).await.unwrap();
+            assert!(n > 0);
+            read += n;
+            if request[..read].ends_with(b"--\r\n") {
+                return socket;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_before_http_execution_does_not_report_a_billable_attempt() {
+        let server = MockServer::start_async().await;
+        let upload = server.mock(|when, then| {
+            when.method(POST).path("/audio/transcriptions");
+            then.status(200).body("{}");
+        });
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let dir = tempfile::tempdir().unwrap();
+        let mut events = Vec::new();
+        let result = transcribe_file_with_progress(
+            &build_stt_client(Duration::from_secs(8)).unwrap(),
+            &server.base_url(),
+            "fixture-key",
+            "model",
+            None,
+            &wav_fixture(dir.path()),
+            RetryPolicy::default(),
+            Duration::from_secs(1),
+            rx,
+            |event| {
+                if matches!(event, SttProgress::Attempt(1)) {
+                    tx.send_replace(true);
+                }
+                events.push(event);
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), AppError::Cancelled);
+        upload.assert_calls(0);
+        assert!(matches!(events.as_slice(), [SttProgress::Attempt(1)]));
+    }
+
+    #[tokio::test]
+    async fn stalled_first_upload_retries_on_a_new_connection() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let client = build_stt_client(Duration::from_secs(8)).unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let mut events = Vec::new();
+        let path = wav_fixture(dir.path());
+        let request = transcribe_provider_file_with_progress(
+            &client,
+            TranscriptionProvider::OpenAi,
+            &url,
+            "fixture-key",
+            OPENAI_MODEL,
+            None,
+            &path,
+            RetryPolicy::default(),
+            Duration::from_secs(30),
+            rx,
+            |event| events.push(event),
+        );
+        let serve = async {
+            let _silent = accept_upload(&listener).await;
+            // Advance only after the actual HTTP request reached the local server.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(11)).await;
+            tokio::time::resume();
+            let mut next = accept_upload(&listener).await;
+            next.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"text\":\"ok\"}")
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(16), async {
+            tokio::join!(request, serve)
+        })
+        .await
+        .expect("retry never arrived after 11s without headers");
+        assert_eq!(result.unwrap().text, "ok");
+        assert!(matches!(events.as_slice(), [
+            SttProgress::Attempt(1),
+            SttProgress::Finished { outcome: "error", category: Some(category), .. },
+            SttProgress::Waiting { attempt: 1, .. },
+            SttProgress::Attempt(2),
+            SttProgress::Finished { outcome: "success", .. },
+        ] if category == "timeout"));
+    }
+
+    #[tokio::test]
+    async fn interrupted_response_preserves_status_and_retry_policy() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = wav_fixture(dir.path());
+        let client = build_stt_client(Duration::from_secs(2)).unwrap();
+        for (status, class) in [
+            (200, RetryClass::Retryable),
+            (401, RetryClass::Terminal),
+            (503, RetryClass::Retryable),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move {
+                let mut socket = accept_upload(&listener).await;
+                let header = format!(
+                    "HTTP/1.1 {status} Test\r\nRetry-After: 30\r\nContent-Length: 100\r\n\r\n{{"
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            });
+            let failure = one_attempt(
+                &client,
+                TranscriptionProvider::OpenRouter,
+                &url,
+                "fixture-key",
+                "model",
+                None,
+                &path,
+                Duration::from_secs(2),
+                Duration::from_secs(3),
+                &mut false,
+            )
+            .await
+            .unwrap_err();
+            tokio::time::timeout(Duration::from_secs(3), task)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(failure.class, class, "{failure:?}");
+            assert_eq!(failure.http_status, Some(status));
+            if status == 503 {
+                assert_eq!(failure.retry_after, Some(Duration::from_secs(30)));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn response_body_limits_cover_known_unknown_exact_and_truncated_lengths() {
         for chunked in [false, true] {
@@ -1486,6 +1650,7 @@ mod tests {
                 &path,
                 Duration::from_secs(1),
                 Duration::from_secs(2),
+                &mut false,
             )
             .await
             .unwrap_err();

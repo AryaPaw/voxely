@@ -41,10 +41,27 @@ impl RetryPolicy {
     }
 
     pub fn scaled_request_timeout(&self, audio_duration: Duration) -> Duration {
-        let extra_ms = (audio_duration.as_secs_f64() * 2.5 * 1000.0) as u64;
-        let from_audio = Duration::from_millis(20_000 + extra_ms);
+        let from_audio =
+            Duration::from_secs(20).saturating_add(audio_duration.saturating_mul(5) / 2);
         let scaled = self.request_timeout.max(from_audio);
         scaled.min(Duration::from_secs(15 * 60))
+    }
+
+    fn attempt_timeout(&self, attempt: u32, audio_duration: Duration) -> Duration {
+        let full = self.scaled_request_timeout(audio_duration);
+        // Keep the full slow-provider allowance on the final (or only) attempt.
+        if attempt >= self.max_attempts() {
+            return full;
+        }
+        let base = if attempt == 1 {
+            (self.request_timeout / 2).max(self.connect_timeout)
+        } else {
+            self.request_timeout.max(self.connect_timeout)
+        };
+        // Allow more upload and inference time for longer files. A short silence
+        // before any response used to consume the entire operation deadline.
+        let extra = audio_duration.saturating_sub(Duration::from_secs(30)) / 3;
+        base.saturating_add(extra).min(full)
     }
 }
 
@@ -395,7 +412,7 @@ impl RetryScheduler {
         self.attempts_used += 1;
         let timeout = self
             .policy
-            .scaled_request_timeout(audio_duration)
+            .attempt_timeout(self.attempts_used, audio_duration)
             .min(self.remaining(now));
         if timeout.is_zero() {
             return AttemptDecision::GiveUp(AppError::RetryDeadlineExceeded);
@@ -630,6 +647,60 @@ mod tests {
             scheduler.start_attempt(start, Duration::ZERO),
             AttemptDecision::GiveUp(_)
         ));
+    }
+
+    #[test]
+    fn quick_attempts_scale_with_upload_and_keep_the_final_allowance() {
+        let policy = RetryPolicy::default();
+        let start = Instant::now();
+        for (seconds, budgets) in [
+            (10, [10, 20, 20, 45]),
+            (30, [10, 20, 20, 95]),
+            (90, [30, 40, 40, 245]),
+            (480, [160, 170, 170, 720]),
+        ] {
+            let mut scheduler = RetryScheduler::new(policy.clone(), start);
+            for (index, seconds_allowed) in budgets.into_iter().enumerate() {
+                assert_eq!(
+                    scheduler.start_attempt(start, Duration::from_secs(seconds)),
+                    AttemptDecision::Run {
+                        attempt: index as u32 + 1,
+                        timeout: Duration::from_secs(seconds_allowed),
+                    }
+                );
+            }
+        }
+        for single in [
+            RetryPolicy {
+                automatic_retries: false,
+                ..policy.clone()
+            },
+            RetryPolicy {
+                additional_retries: 0,
+                ..policy.clone()
+            },
+        ] {
+            assert_eq!(
+                single.attempt_timeout(1, Duration::from_secs(30)),
+                Duration::from_secs(95)
+            );
+        }
+        let custom = RetryPolicy {
+            request_timeout: Duration::from_secs(60),
+            ..policy
+        };
+        assert_eq!(
+            custom.attempt_timeout(1, Duration::ZERO),
+            Duration::from_secs(30)
+        );
+        let mut scheduler = RetryScheduler::new(custom, start);
+        assert_eq!(
+            scheduler.start_attempt(scheduler.deadline - Duration::from_secs(2), Duration::MAX),
+            AttemptDecision::Run {
+                attempt: 1,
+                timeout: Duration::from_secs(2)
+            }
+        );
     }
 
     #[test]

@@ -223,8 +223,12 @@ export function HistoryCard({
   const processing = item.status === "processing";
   const emptySuccess = item.status === "completed" && !(item.transcript ?? "").trim();
   const canRetry = Boolean((item.rawAudioPath || item.processedAudioPath) && item.durationMs > 0);
+  const stoppedWithAudio =
+    item.lastErrorCode === "TranscriptionStopped" && canRetry && !item.transcript && !processing;
   const processingLabel = item.processedAudioPath ? copy.processing : copy.processingAudio;
   const busy = processing || retrying;
+  const stopLabel =
+    retrying || item.transcript ? copy.cancelRetry : copy.overlayStopTranscriptionAria;
   const latestStatus =
     item.lastErrorCode === "RecordingTooLarge" || item.lastErrorCode === "RecordingTruncated"
       ? localizedError(item.lastErrorCode, copy, item.lastErrorMessage ?? undefined)
@@ -449,12 +453,13 @@ export function HistoryCard({
               {copied ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
             </Button>
           ) : null}
-          {busy ? (
+          {busy && item.durationMs > 0 ? (
             <Button
               type="button"
               size="icon"
               variant="ghost"
-              aria-label={copy.cancelRetry}
+              aria-label={stopLabel}
+              title={stopLabel}
               onClick={() => {
                 void api.cancelRetry(item.id).catch((error: unknown) => {
                   reportError(formatInvokeError(error, copy));
@@ -535,7 +540,7 @@ export function HistoryCard({
       <p className="mt-2 whitespace-pre-wrap break-words text-sm leading-6">
         {failed && !item.transcript ? (
           <>
-            {copy.transcriptUnavailable}
+            {stoppedWithAudio ? copy.errTranscriptionStopped : copy.transcriptUnavailable}
             {canRetry ? (
               <>
                 {" "}
@@ -565,7 +570,7 @@ export function HistoryCard({
           (item.transcript ?? copy.processing)
         )}
       </p>
-      {latestStatus ? (
+      {latestStatus && !stoppedWithAudio ? (
         <p role="status" className="mt-2 text-xs text-destructive">
           {latestStatus}
           {failed && !canRetry ? ` ${copy.retryUnavailable}` : ""}

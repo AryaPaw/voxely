@@ -265,6 +265,26 @@ describe("OverlayApp", () => {
     await waitFor(() => expect(pill).toHaveClass("overlay-pill-cancel"));
   });
 
+  it.each([
+    { kind: "saving" },
+    { kind: "processingAudio" },
+    { kind: "transcribing", attempt: 1 },
+    { kind: "retryWaiting", attempt: 1, delayMs: 500 },
+  ] as const)("offers to keep audio while $kind", async (state) => {
+    render(<OverlayApp />);
+    await screen.findByText("Recording");
+    act(() => {
+      overlayHandlers[0]({
+        payload: { revision: 2, generation: 1, epoch: 1, visible: true, state },
+      });
+    });
+    const pill = await screen.findByRole("button", { name: /keep audio in History/ });
+    fireEvent.pointerEnter(pill, { clientX: 12, clientY: 8 });
+    await screen.findByText("Stop and keep audio");
+    fireEvent.click(pill);
+    expect(invoke).toHaveBeenCalledWith("cancel_overlay_dictation", { generation: 1, epoch: 1 });
+  });
+
   it("BUG-HUD-R1 keeps recording until a newer overlay revision arrives", async () => {
     render(<OverlayApp />);
     expect(await screen.findByText("Recording")).toBeInTheDocument();

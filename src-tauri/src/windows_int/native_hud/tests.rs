@@ -20,6 +20,7 @@ fn native_hud_uses_existing_theme_and_translation_sources() {
             "overlayRetry",
             "overlayError",
             "overlayCancel",
+            "overlayStopTranscription",
             "overlayRecordingLimit",
         ] {
             assert!(render::copy(key, locale).is_some(), "{key}/{locale}");
@@ -58,6 +59,7 @@ fn native_hud_limit_label_does_not_hide_transcription_or_errors() {
     assert_eq!(render::label(&frame, false), "Processing");
     frame.snapshot.state = SessionState::Transcribing { attempt: 2 };
     assert_eq!(render::label(&frame, false), "Transcribing (try 2)");
+    assert_eq!(render::label(&frame, true), "Stop and keep audio");
     frame.snapshot.state = SessionState::Failed {
         message: "private details".into(),
         code: "test".into(),

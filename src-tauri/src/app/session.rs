@@ -152,6 +152,7 @@ pub struct AppContext {
     pub settings_recovery: Mutex<bool>,
     pub filter_recording: AtomicBool,
     cancelled_deletion_retries: Arc<Mutex<HashSet<String>>>,
+    pending_transcription_stops: Mutex<HashSet<String>>,
     pending_attempts: Mutex<Vec<PendingAttempt>>,
 }
 
@@ -247,6 +248,7 @@ impl AppContext {
             settings_recovery: Mutex::new(recovered),
             filter_recording: AtomicBool::new(false),
             cancelled_deletion_retries: Arc::new(Mutex::new(HashSet::new())),
+            pending_transcription_stops: Mutex::new(HashSet::new()),
             pending_attempts: Mutex::new(Vec::new()),
         })
     }
@@ -308,7 +310,7 @@ pub fn toggle_recording(app: &AppHandle) -> Result<(), AppError> {
 }
 
 pub fn cancel_recording(app: &AppHandle) -> Result<(), AppError> {
-    cancel_recording_checked(app, None)
+    cancel_recording_checked(app, CancelSource::Global)
 }
 
 pub fn cancel_recording_from_hud(
@@ -316,21 +318,56 @@ pub fn cancel_recording_from_hud(
     generation: u64,
     epoch: u64,
 ) -> Result<(), AppError> {
-    cancel_recording_checked(app, Some((generation, epoch)))
+    cancel_recording_checked(app, CancelSource::Hud(generation, epoch))
 }
 
-fn cancel_recording_checked(app: &AppHandle, ticket: Option<(u64, u64)>) -> Result<(), AppError> {
-    let ctx = app.state::<Arc<AppContext>>();
-    let _session_lifecycle = ctx.session_lifecycle.lock();
-    if ticket.is_some_and(|ticket| !hud_cancel_ticket_matches(&ctx, ticket)) {
-        return Ok(());
+enum CancelSource<'a> {
+    Global,
+    Hud(u64, u64),
+    History(&'a str),
+}
+
+// Check the owner and signal under the same lifecycle lock. A stale History
+// command must never discard a new capture, even for the same visible row.
+fn signal_cancel_if_current(ctx: &AppContext, source: CancelSource<'_>) -> bool {
+    match source {
+        CancelSource::Hud(generation, epoch) => {
+            if !hud_cancel_ticket_matches(ctx, (generation, epoch)) {
+                return false;
+            }
+        }
+        CancelSource::History(id) => {
+            if ctx.session_recording_id.lock().as_deref() != Some(id) {
+                signal_retry_cancel(&ctx.retry_cancel, id);
+                return false;
+            }
+            if !matches!(
+                *ctx.state.lock(),
+                SessionState::Saving
+                    | SessionState::ProcessingAudio
+                    | SessionState::Transcribing { .. }
+                    | SessionState::RetryWaiting { .. }
+            ) {
+                return false;
+            }
+        }
+        CancelSource::Global => {}
     }
-    let _admission = crate::app::operations::lock_admission(&ctx);
     ctx.session_generation.fetch_add(1, Ordering::SeqCst);
     if let Some(tx) = ctx.cancel_tx.lock().as_ref() {
         let _ = tx.send(true);
     }
-    cancel_history_retries(&ctx);
+    cancel_history_retries(ctx);
+    true
+}
+
+fn cancel_recording_checked(app: &AppHandle, source: CancelSource<'_>) -> Result<(), AppError> {
+    let ctx = app.state::<Arc<AppContext>>();
+    let _session_lifecycle = ctx.session_lifecycle.lock();
+    let _admission = crate::app::operations::lock_admission(&ctx);
+    if !signal_cancel_if_current(&ctx, source) {
+        return Ok(());
+    }
     let state = ctx.state.lock().clone();
     match state {
         SessionState::StartingRecording | SessionState::Recording => {
@@ -390,15 +427,17 @@ fn cancel_recording_checked(app: &AppHandle, ticket: Option<(u64, u64)>) -> Resu
         | SessionState::ProcessingAudio
         | SessionState::Transcribing { .. }
         | SessionState::RetryWaiting { .. } => {
-            fail_active_recording_locked(&ctx, &AppError::Cancelled);
+            let saved = stop_saved_transcription_locked(&ctx, &_admission);
             ctx.emit_history(app);
-            if ctx.transition(SessionEvent::Cancelled).is_err() {
-                return Ok(());
-            }
+            ctx.transition(SessionEvent::Cancelled)?;
             ctx.emit_state(app);
             play_end_cue(&ctx);
             hide_overlay_now(app);
-            Ok(())
+            if let Err(err) = &saved {
+                tracing::error!(error = %err, "persist stopped transcription");
+                crate::notify::show_error(app, err);
+            }
+            saved
         }
         _ => {
             if ctx.insert_in_flight.load(Ordering::SeqCst) {
@@ -409,6 +448,62 @@ fn cancel_recording_checked(app: &AppHandle, ticket: Option<(u64, u64)>) -> Resu
             Ok(())
         }
     }
+}
+
+// The WAV is already durable when finish_stop releases session_lifecycle.
+// "Cancelled" is a deletion tombstone, reserved for discarded captures.
+fn stop_saved_transcription_locked(
+    ctx: &AppContext,
+    admission: &parking_lot::MutexGuard<'_, ()>,
+) -> Result<(), AppError> {
+    let id = ctx.session_recording_id.lock().clone();
+    let Some(id) = id else { return Ok(()) };
+    ctx.pending_transcription_stops.lock().insert(id.clone());
+    clear_live_session_locked(ctx, &id);
+    finish_transcription_stop(ctx, &id, admission).map(|_| ())
+}
+
+// Keep History in Processing until the old worker has relinquished the upload
+// path. A transient SQLite failure leaves only the id for the recovery tick.
+fn finish_transcription_stop(
+    ctx: &AppContext,
+    id: &str,
+    _admission: &parking_lot::MutexGuard<'_, ()>,
+) -> Result<bool, AppError> {
+    if !ctx.pending_transcription_stops.lock().contains(id) || ctx.in_flight.lock().contains(id) {
+        return Ok(false);
+    }
+    let history = ctx.history.lock();
+    if let Some(mut rec) = history.get(id)? {
+        if rec.status == RecordingStatus::Processing {
+            rec.status = RecordingStatus::Interrupted;
+            rec.updated_at = chrono::Utc::now();
+            if rec.last_error_code.as_deref() != Some(AppError::RecordingTruncated.code()) {
+                rec.last_error_code = Some(AppError::TranscriptionStopped.code().into());
+                rec.last_error_message = Some(AppError::TranscriptionStopped.user_message());
+            }
+            history.update(&rec)?;
+        }
+    }
+    drop(history);
+    ctx.pending_transcription_stops.lock().remove(id);
+    Ok(true)
+}
+
+fn release_live_transcription(ctx: &AppContext, id: &str) -> Result<bool, AppError> {
+    let admission = crate::app::operations::lock_admission(ctx);
+    ctx.in_flight.lock().remove(id);
+    finish_transcription_stop(ctx, id, &admission)
+}
+
+fn recover_transcription_stops(ctx: &AppContext) -> bool {
+    let ids = ctx.pending_transcription_stops.lock().clone();
+    let mut changed = false;
+    for id in ids {
+        let admission = crate::app::operations::lock_admission(ctx);
+        changed |= finish_transcription_stop(ctx, &id, &admission).unwrap_or(false);
+    }
+    changed
 }
 
 // Caller holds session_lifecycle, including through cancellation's state mutation.
@@ -957,13 +1052,7 @@ pub fn signal_retry_cancel(
 }
 
 pub fn cancel_history_retry(app: &AppHandle, recording_id: &str) -> Result<(), AppError> {
-    let ctx = app.state::<Arc<AppContext>>();
-    let session_id = ctx.session_recording_id.lock().clone();
-    if session_id.as_deref() == Some(recording_id) {
-        return cancel_recording(app);
-    }
-    let _ = signal_retry_cancel(&ctx.retry_cancel, recording_id);
-    Ok(())
+    cancel_recording_checked(app, CancelSource::History(recording_id))
 }
 
 pub fn should_auto_stop_capture(state: &SessionState, capture_finished: bool) -> bool {
@@ -1702,7 +1791,8 @@ fn finish_stop(
             generation,
             ctx.session_generation.load(Ordering::SeqCst),
         ) {
-            cleanup_stale_pipeline_audio(&ctx, &recording_id);
+            // This worker only read the WAV. A history retry can already own
+            // the upload path by the time the read completes.
             return;
         }
         let outcome = match samples {
@@ -1722,15 +1812,16 @@ fn finish_stop(
         };
         let Some(session_lifecycle) = lock_current_session_generation(&ctx, generation) else {
             // Cancellation, shutdown, or a newer take owns global session state now.
-            cleanup_stale_pipeline_audio(&ctx, &recording_id);
             return;
         };
         match outcome {
             Ok(()) => {}
             Err(AppError::Cancelled) => {
-                let ctx = app_handle.state::<Arc<AppContext>>();
-                discard_cancelled_recording(&ctx, &recording_id);
-                clear_live_session_locked(&ctx, &recording_id);
+                let admission = crate::app::operations::lock_admission(&ctx);
+                if let Err(err) = stop_saved_transcription_locked(&ctx, &admission) {
+                    tracing::error!(error = %err, "persist interrupted pipeline");
+                    crate::notify::show_error(&app_handle, &err);
+                }
                 ctx.emit_history(&app_handle);
                 let _ = ctx.transition(SessionEvent::Cancelled);
                 ctx.emit_state(&app_handle);
@@ -1767,12 +1858,23 @@ async fn process_and_transcribe(
 ) -> Result<(), AppError> {
     let ctx = app.state::<Arc<AppContext>>();
     let cancel = begin_live_transcription(&ctx, &recording_id, generation)?;
-    let finish = || {
-        ctx.in_flight.lock().remove(&recording_id);
-    };
     let outcome =
         process_and_transcribe_inner(&app, &recording_id, samples, generation, cancel).await;
-    finish();
+    // Keep ownership through cleanup. A manual retry uses the same .stt.wav
+    // name and may start as soon as the reservation is released.
+    if generation != ctx.session_generation.load(Ordering::SeqCst)
+        || matches!(outcome, Err(AppError::Cancelled))
+    {
+        cleanup_stale_pipeline_audio(&ctx, &recording_id);
+    }
+    match release_live_transcription(&ctx, &recording_id) {
+        Ok(true) => ctx.emit_history(&app),
+        Ok(false) => {}
+        Err(err) => {
+            tracing::error!(error = %err, "defer stopped transcription status update");
+            crate::notify::show_error(&app, &err);
+        }
+    }
     outcome
 }
 
@@ -2814,7 +2916,12 @@ fn salvage_raw_tmp(audio_root: &Path, rec: &mut crate::history::repository::Reco
 }
 
 fn begin_transcription(ctx: &AppContext, recording_id: &str) -> Result<(), AppError> {
-    if ctx.compare_running.load(Ordering::SeqCst) {
+    if ctx.compare_running.load(Ordering::SeqCst)
+        || ctx
+            .pending_transcription_stops
+            .lock()
+            .contains(recording_id)
+    {
         return Err(AppError::TranscriptionInProgress);
     }
     // Settings can change after admission. Reserve the validated maximum so a
@@ -2908,16 +3015,14 @@ fn emit_stt_progress(
         }
         SttProgress::Attempt(_) | SttProgress::Waiting { .. } => {}
     }
-    if ctx.session_recording_id.lock().as_deref() != Some(recording_id)
-        && !ctx.in_flight.lock().contains(recording_id)
-    {
-        return Ok(());
-    }
     let event = match progress {
         SttProgress::Attempt(attempt) => SessionEvent::TranscriptAttemptStarted { attempt },
         SttProgress::Waiting { attempt, delay } => SessionEvent::RetryScheduled { attempt, delay },
         SttProgress::Finished { .. } => return Ok(()),
     };
+    // Do not let a late progress event put a cancelled session back into
+    // Transcribing between checking the owner and changing the state.
+    let _lifecycle = ctx.session_lifecycle.lock();
     if ctx.session_recording_id.lock().as_deref() == Some(recording_id)
         && ctx.transition(event).is_ok()
     {
@@ -3104,7 +3209,7 @@ async fn run_transcription(
     attempt_offset: u32,
     cancel: tokio::sync::watch::Receiver<bool>,
 ) -> Result<crate::transcription::openrouter::TranscriptionSuccess, AppError> {
-    let upload_duration = crate::audio::capture::capture_wav_duration_ms(path)? as i64;
+    let upload_duration = crate::audio::capture::capture_wav_duration_ms(path)?;
     let original_duration = i64::try_from(audio_duration.as_millis())
         .map_err(|_| AppError::AudioProcessingFailed("audio duration overflow".into()))?;
     let client = {
@@ -3125,7 +3230,7 @@ async fn run_transcription(
         language,
         path,
         policy,
-        audio_duration,
+        Duration::from_millis(upload_duration),
         cancel,
         move |progress| {
             let ctx = app_for_progress.state::<Arc<AppContext>>();
@@ -3133,7 +3238,7 @@ async fn run_transcription(
                 if let Err(error) = ctx.history.lock().record_silence_metrics(
                     &recording_id_owned,
                     original_duration,
-                    upload_duration,
+                    upload_duration as i64,
                 ) {
                     let mut stored = persistence_error_for_callback.lock();
                     if stored.is_none() {
@@ -3243,6 +3348,7 @@ fn apply_configured_retention_admitted(
     }
     let settings = ctx.settings.lock().clone();
     let mut protected = crate::app::operations::protected_recording_ids(ctx);
+    protected.extend(ctx.pending_transcription_stops.lock().iter().cloned());
     protected.extend(
         ctx.pending_attempts
             .lock()
@@ -3284,7 +3390,8 @@ pub fn start_retention_maintenance(app: AppHandle) {
             tokio::select! {
                 _ = recovery_interval.tick() => {
                     let ctx = app.state::<Arc<AppContext>>();
-                    if flush_pending_attempts(&ctx) { ctx.emit_history(&app); }
+                    let stopped = recover_transcription_stops(&ctx);
+                    if flush_pending_attempts(&ctx) || stopped { ctx.emit_history(&app); }
                     schedule_deferred_shutdown_exit(&app, &ctx);
                     continue;
                 },
@@ -6226,6 +6333,179 @@ mod tests {
     }
 
     #[test]
+    fn stopping_transcription_keeps_retryable_audio_and_attempts_after_restart() {
+        for state in [
+            SessionState::ProcessingAudio,
+            SessionState::Transcribing { attempt: 1 },
+            SessionState::RetryWaiting {
+                attempt: 1,
+                delay_ms: 500,
+            },
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = AppContext::initialize(dir.path().to_path_buf()).unwrap();
+            let mut rec = new_recording("vendor/model".into());
+            rec.duration_ms = 100;
+            let processing = matches!(state, SessionState::ProcessingAudio);
+            let name = if processing {
+                format!("{}.raw.wav", rec.id)
+            } else {
+                format!("{}.processed.wav", rec.id)
+            };
+            if processing {
+                rec.raw_audio_path = Some(name.clone());
+            } else {
+                rec.processed_audio_path = Some(name.clone());
+            }
+            let file = audio_dir(dir.path()).join(name);
+            write_pcm16_wav(&file, 16_000, &[0.1; 1600]).unwrap();
+            let original = std::fs::read(&file).unwrap();
+            ctx.history.lock().insert(&rec).unwrap();
+            *ctx.state.lock() = state.clone();
+            *ctx.session_recording_id.lock() = Some(rec.id.clone());
+            ctx.session_generation.store(7, Ordering::SeqCst);
+            let (tx, _) = tokio::sync::watch::channel(false);
+            *ctx.cancel_tx.lock() = Some(tx);
+            let rx = begin_live_transcription(&ctx, &rec.id, 7).unwrap();
+            if matches!(state, SessionState::RetryWaiting { .. }) {
+                persist_attempt(
+                    &ctx,
+                    &rec.id,
+                    &rec.model,
+                    1,
+                    "error",
+                    Some(503),
+                    500,
+                    Some("http".into()),
+                    Some(0.01),
+                    None,
+                )
+                .unwrap();
+            }
+            {
+                let _lifecycle = ctx.session_lifecycle.lock();
+                let _admission = crate::app::operations::lock_admission(&ctx);
+                assert!(!signal_cancel_if_current(
+                    &ctx,
+                    CancelSource::History("stale")
+                ));
+                assert!(!*rx.borrow());
+                ctx.overlay.lock().show(7);
+                let epoch = ctx.overlay.lock().epoch;
+                let source = match state {
+                    SessionState::ProcessingAudio => CancelSource::History(&rec.id),
+                    SessionState::Transcribing { .. } => CancelSource::Hud(7, epoch),
+                    _ => CancelSource::Global,
+                };
+                assert!(signal_cancel_if_current(&ctx, source));
+                stop_saved_transcription_locked(&ctx, &_admission).unwrap();
+                ctx.transition(SessionEvent::Cancelled).unwrap();
+            }
+            assert!(*rx.borrow());
+            assert!(ctx.session_recording_id.lock().is_none());
+            assert_eq!(*ctx.state.lock(), SessionState::Idle);
+            assert_eq!(
+                persist_live_recording(&ctx, 7, &rx, &rec),
+                Err(AppError::Cancelled)
+            );
+            if matches!(state, SessionState::Transcribing { .. }) {
+                persist_attempt(
+                    &ctx,
+                    &rec.id,
+                    &rec.model,
+                    1,
+                    "cancelled",
+                    None,
+                    100,
+                    Some("cancelled".into()),
+                    None,
+                    None,
+                )
+                .unwrap();
+            }
+            cleanup_stale_pipeline_audio(&ctx, &rec.id);
+            assert!(!recover_transcription_stops(&ctx));
+            assert_eq!(
+                ctx.history.lock().get(&rec.id).unwrap().unwrap().status,
+                RecordingStatus::Processing
+            );
+            assert_eq!(
+                begin_transcription(&ctx, &rec.id),
+                Err(AppError::TranscriptionInProgress)
+            );
+            assert!(release_live_transcription(&ctx, &rec.id).unwrap());
+            assert_eq!(
+                ctx.history.lock().get(&rec.id).unwrap().unwrap().status,
+                RecordingStatus::Interrupted
+            );
+            begin_transcription(&ctx, &rec.id).unwrap();
+            ctx.in_flight.lock().remove(&rec.id);
+            drop(ctx);
+            let reopened = AppContext::initialize(dir.path().to_path_buf()).unwrap();
+            let saved = reopened.history.lock().get(&rec.id).unwrap().unwrap();
+            assert_eq!(saved.status, RecordingStatus::Interrupted);
+            assert_eq!(
+                saved.last_error_code.as_deref(),
+                Some("TranscriptionStopped")
+            );
+            assert!(can_retry_from_history(&saved));
+            assert_eq!(saved.duration_ms, 100);
+            assert_eq!(saved.attempt_count, i64::from(!processing));
+            assert_eq!(std::fs::read(&file).unwrap(), original);
+            validate_retry_audio_path(&file).unwrap();
+            let upload = write_stt_upload(&file, &Default::default()).unwrap();
+            validate_retry_audio_path(&upload).unwrap();
+            let stats = reopened
+                .history
+                .lock()
+                .get_usage_statistics(
+                    rec.created_at - chrono::Duration::seconds(1),
+                    chrono::Utc::now() + chrono::Duration::seconds(1),
+                )
+                .unwrap();
+            assert_eq!(stats.api_requests, if processing { 0 } else { 1 });
+            if matches!(state, SessionState::RetryWaiting { .. }) {
+                assert_eq!(stats.reported_cost_usd, 0.01);
+            }
+        }
+    }
+
+    #[test]
+    fn stopped_transcription_recovers_after_temporary_storage_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = AppContext::initialize(dir.path().to_path_buf()).unwrap();
+        let mut rec = new_recording("vendor/model".into());
+        rec.duration_ms = 100;
+        rec.raw_audio_path = Some(format!("{}.raw.wav", rec.id));
+        rec.last_error_code = Some(AppError::RecordingTruncated.code().into());
+        let file = audio_dir(dir.path()).join(rec.raw_audio_path.as_ref().unwrap());
+        write_pcm16_wav(&file, 16000, &[0.2; 1600]).unwrap();
+        ctx.history.lock().insert(&rec).unwrap();
+        *ctx.session_recording_id.lock() = Some(rec.id.clone());
+        let db = Connection::open(dir.path().join("history.sqlite")).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_stop BEFORE UPDATE OF status ON recordings BEGIN SELECT RAISE(ABORT,'busy'); END;").unwrap();
+        {
+            let _lifecycle = ctx.session_lifecycle.lock();
+            let admission = crate::app::operations::lock_admission(&ctx);
+            assert!(stop_saved_transcription_locked(&ctx, &admission).is_err());
+        }
+        assert!(!recover_transcription_stops(&ctx));
+        assert_eq!(
+            begin_transcription(&ctx, &rec.id),
+            Err(AppError::TranscriptionInProgress)
+        );
+        db.execute_batch("DROP TRIGGER reject_stop;").unwrap();
+        assert!(recover_transcription_stops(&ctx));
+        assert!(!recover_transcription_stops(&ctx));
+        let saved = ctx.history.lock().get(&rec.id).unwrap().unwrap();
+        assert_eq!(saved.status, RecordingStatus::Interrupted);
+        assert_eq!(saved.last_error_code, rec.last_error_code);
+        assert_eq!(saved.raw_audio_path, rec.raw_audio_path);
+        validate_retry_audio_path(&file).unwrap();
+        begin_transcription(&ctx, &rec.id).unwrap();
+    }
+
+    #[test]
     fn cancel_during_stopping_hides_history_until_audio_cleanup_finishes() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = AppContext::initialize(dir.path().to_path_buf()).unwrap();
@@ -6239,6 +6519,10 @@ mod tests {
         *ctx.state.lock() = SessionState::StoppingRecording;
         ctx.capture_stopping.store(true, Ordering::SeqCst);
 
+        assert!(!signal_cancel_if_current(
+            &ctx,
+            CancelSource::History(&rec.id)
+        ));
         discard_stopping_recording_locked(&ctx);
 
         let tombstone = ctx.history.lock().get(&rec.id).unwrap().unwrap();

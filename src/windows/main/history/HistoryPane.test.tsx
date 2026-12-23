@@ -49,6 +49,35 @@ function recording(patch: Partial<Recording> = {}): Recording {
 }
 
 describe("HistoryPane", () => {
+  it.each(["en", "ru"] as const)(
+    "keeps stopped audio available for retry in %s",
+    async (locale) => {
+      const copy = messagesFor(locale);
+      render(
+        <HistoryCard
+          item={recording({
+            status: "interrupted",
+            transcript: null,
+            lastErrorCode: "TranscriptionStopped",
+            rawAudioPath: null,
+            processedAudioPath: "processed.wav",
+          })}
+          copy={copy}
+          detailsOpen={false}
+          onToggleDetails={vi.fn()}
+          onRefresh={vi.fn(async () => undefined)}
+        />,
+      );
+      const message = screen.getByText(copy.errTranscriptionStopped);
+      expect(message).not.toHaveClass("text-destructive");
+      expect(screen.queryByText(copy.transcriptUnavailable)).not.toBeInTheDocument();
+      fireEvent.click(within(message).getByRole("button"));
+      await waitFor(() =>
+        expect(invoke).toHaveBeenCalledWith("retry_recording", { id: "1", provider: "openrouter" }),
+      );
+    },
+  );
+
   it.each([
     ["openai", "openrouter", "OpenRouter", "retry_recording"],
     ["openrouter", "openai", "OpenAI direct", "manual_reprocess"],
@@ -655,7 +684,26 @@ describe("HistoryPane", () => {
       />,
     );
     expect(screen.getByText("Обработка")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Отменить повтор" })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: messagesFor("ru").overlayStopTranscriptionAria }),
+    ).toBeInTheDocument();
+  });
+
+  it("does not offer to stop a live microphone capture from History", () => {
+    const copy = messagesFor("en");
+    render(
+      <HistoryCard
+        item={recording({ status: "processing", durationMs: 0, transcript: null })}
+        copy={copy}
+        detailsOpen={false}
+        onToggleDetails={vi.fn()}
+        onRefresh={vi.fn(async () => undefined)}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", { name: copy.overlayStopTranscriptionAria }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: copy.cancelRetry })).not.toBeInTheDocument();
   });
 
   it("does not fetch audio until listen", async () => {
@@ -756,7 +804,9 @@ describe("HistoryPane", () => {
         onRefresh={async () => undefined}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Отменить повтор" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: messagesFor("ru").overlayStopTranscriptionAria }),
+    );
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith("cancel_history_retry", { id: "1" });
     });

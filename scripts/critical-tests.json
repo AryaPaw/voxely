@@ -210,6 +210,11 @@
       "purpose": "Retry transient provider failures and cancel an in-flight HTTP request using the real request pipeline and a local server.",
       "tests": [
         "transcription::openrouter::tests::retries_503_then_success",
+        "transcription::openrouter::tests::stalled_first_upload_retries_on_a_new_connection",
+        "transcription::openrouter::tests::interrupted_response_preserves_status_and_retry_policy",
+        "app::session::tests::stopping_transcription_keeps_retryable_audio_and_attempts_after_restart",
+        "app::session::tests::stopped_transcription_recovers_after_temporary_storage_failure",
+        "transcription::openrouter::tests::cancel_before_http_execution_does_not_report_a_billable_attempt",
         "transcription::openrouter::tests::cancel_aborts_in_flight_http",
         "transcription::openrouter::tests::response_body_limits_cover_known_unknown_exact_and_truncated_lengths",
         "transcription::openrouter::tests::prewarm_stops_at_cap_without_waiting_for_chunked_eof",

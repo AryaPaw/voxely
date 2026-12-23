@@ -23,6 +23,7 @@
   "IllegalTransition": "errIllegalTransition",
   "TranscriptionInProgress": "errTranscriptionInProgress",
   "Interrupted": "errInterrupted",
+  "TranscriptionStopped": "errTranscriptionStopped",
   "none": "updateNone",
   "available": "updateAvailable",
   "installed": "updateInstalled",

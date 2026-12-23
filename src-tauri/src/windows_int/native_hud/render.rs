@@ -44,7 +44,13 @@ pub(super) fn copy(key: &str, locale: &str) -> Option<&'static str> {
 
 pub(super) fn label(frame: &Frame, hovered: bool) -> String {
     let key = if hovered {
-        "overlayCancel"
+        match frame.snapshot.state {
+            SessionState::Saving
+            | SessionState::ProcessingAudio
+            | SessionState::Transcribing { .. }
+            | SessionState::RetryWaiting { .. } => "overlayStopTranscription",
+            _ => "overlayCancel",
+        }
     } else if frame.snapshot.limit_reached
         && matches!(
             frame.snapshot.state,

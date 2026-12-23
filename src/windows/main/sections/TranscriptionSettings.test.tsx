@@ -323,7 +323,7 @@ describe("TranscriptionSettings", () => {
     expect(attempts).toHaveValue(2);
     expect(onChange).not.toHaveBeenCalled();
 
-    const request = screen.getByLabelText("Request timeout (ms)");
+    const request = screen.getByLabelText("Base request timeout (ms)");
     fireEvent.change(request, { target: { value: "800000" } });
     fireEvent.blur(request);
     expect(request).toHaveValue(20000);

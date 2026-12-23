@@ -54,6 +54,8 @@ pub enum AppError {
     DisclosureRequired,
     #[error("Recording was interrupted")]
     Interrupted,
+    #[error("Transcription stopped, audio saved")]
+    TranscriptionStopped,
 }
 
 impl AppError {
@@ -88,6 +90,7 @@ impl AppError {
                 "Перед записью подтвердите сведения о передаче аудио и хранении данных".into()
             }
             Self::Interrupted => "Запись прервана. Можно повторить расшифровку".into(),
+            Self::TranscriptionStopped => "Расшифровка остановлена. Аудио сохранено".into(),
         }
     }
 
@@ -118,6 +121,7 @@ impl AppError {
             Self::TranscriptionInProgress => "TranscriptionInProgress",
             Self::DisclosureRequired => "DisclosureRequired",
             Self::Interrupted => "Interrupted",
+            Self::TranscriptionStopped => "TranscriptionStopped",
         }
     }
 }
@@ -194,6 +198,7 @@ mod tests {
             (AppError::TranscriptionInProgress, "TranscriptionInProgress"),
             (AppError::DisclosureRequired, "DisclosureRequired"),
             (AppError::Interrupted, "Interrupted"),
+            (AppError::TranscriptionStopped, "TranscriptionStopped"),
         ];
         for (error, code) in cases {
             let encoded = serde_json::to_value(&error).unwrap();

@@ -175,7 +175,13 @@ export function OverlayApp() {
   const status = overlayHudLabel(snapshot.visible, state, copy, Boolean(snapshot.limitReached));
   const showDots = busy && !cancelReady && !recording;
   const clock = recording && !cancelReady ? formatClock(elapsed) : "";
-  const cancelHint = cancelReady ? copy.overlayCancel : busy ? copy.overlayCancelAria : status;
+  const keepAudio =
+    state.kind === "saving" ||
+    state.kind === "processingAudio" ||
+    state.kind === "transcribing" ||
+    state.kind === "retryWaiting";
+  const cancelLabel = keepAudio ? copy.overlayStopTranscription : copy.overlayCancel;
+  const cancelHint = keepAudio ? copy.overlayStopTranscriptionAria : copy.overlayCancelAria;
 
   if (!overlayShouldRender(snapshot.visible, state)) {
     return <div className="overlay-shell overlay-shell-hidden" aria-hidden="true" />;
@@ -190,10 +196,10 @@ export function OverlayApp() {
         onPointerEnter={checkCancelHover}
         onPointerMove={checkCancelHover}
         onPointerLeave={disarmCancelHover}
-        aria-label={cancelHint}
+        aria-label={cancelReady ? cancelLabel : busy ? cancelHint : status}
       >
         {cancelReady ? (
-          <span className="overlay-center overlay-cancel">{copy.overlayCancel}</span>
+          <span className="overlay-center overlay-cancel">{cancelLabel}</span>
         ) : (
           <>
             <span className={`overlay-dot${recording ? " overlay-dot-live" : ""}`} />
