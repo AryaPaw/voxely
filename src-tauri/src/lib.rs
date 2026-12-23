@@ -2,11 +2,6 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::field_reassign_with_default)]
 
-#[cfg(all(test, target_os = "windows"))]
-// Unit tests load the same Tauri Windows resources as the application.
-#[link(name = "resource", kind = "static")]
-unsafe extern "C" {}
-
 mod app;
 mod audio;
 mod commands;

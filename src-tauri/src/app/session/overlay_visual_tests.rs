@@ -16,6 +16,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT,
 };
 
+// tauri-runtime-wry 2.14 no longer paints the zero-filled host surface
+// that used to become visible when DWM alpha was disabled. Recreate it
+// only for fault injection, without changing WebView2 or the reveal path.
+fn prepare_alpha_loss(window: &tauri::WebviewWindow) -> Result<(), String> {
+    window
+        .as_ref()
+        .window()
+        .set_background_color(Some(tauri::window::Color(0, 0, 0, 0)))
+        .map_err(|error| error.to_string())
+}
+
 struct FixtureAssets(std::path::PathBuf);
 
 const FIXTURE_INSET: i32 = 96;
@@ -346,6 +357,7 @@ fn run_overlay_fixture(warmed: bool, theme: &str) {
                             hide_overlay_hwnd(&hud);
                             unsafe { let _ = ShowWindow(HWND(legacy_raw as *mut _), SW_SHOWNOACTIVATE); }
                             crate::windows_int::overlay::apply_overlay_exstyle(legacy_raw);
+                            prepare_alpha_loss(&app.get_webview_window("legacy").ok_or("legacy missing")?)?;
                             Ok(())
                         })?;
                         check_hud_style(hud_raw, false)?;
@@ -371,10 +383,12 @@ fn run_overlay_fixture(warmed: bool, theme: &str) {
                             hud.set_position(Position::Physical(PhysicalPosition::new(pos.x + FIXTURE_INSET, pos.y + FIXTURE_INSET)))
                                 .map_err(|e| e.to_string())?;
                             check_hud_style(hud_raw, true)?;
+                            prepare_alpha_loss(&hud)?;
                             unsafe { let _ = ShowWindow(HWND(legacy_raw as *mut _), windows::Win32::UI::WindowsAndMessaging::SW_HIDE); }
                             Ok(())
                         })?;
                         std::thread::sleep(Duration::from_millis(400));
+                        println!("production_alpha_enabled PASS {}", pixel_sample(backdrop_raw, hud_raw)?);
                         // A subsequent normal show must restore lost alpha.
                         on_ui(&handle, move |_| {
                             unsafe {

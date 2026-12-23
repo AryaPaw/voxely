@@ -2,16 +2,6 @@
 mod build_date;
 
 fn main() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        // The test harness explicitly links the same Tauri resource library as
-        // the application, including icons, version and the activation manifest.
-        let out_dir = std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR for build scripts");
-        println!(
-            "cargo:rustc-link-search=native={}",
-            std::path::Path::new(&out_dir).display()
-        );
-    }
-
     println!("cargo:rerun-if-env-changed=VOXELY_BUILD_DATE");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     println!("cargo:rerun-if-env-changed=VOXELY_LOCAL_BUILD");
@@ -42,6 +32,7 @@ fn main() {
             panic!("dist/overlay.html is not the overlay entry");
         }
     }
+    // tauri-build 2.8.1+ links these resources into test executables as well.
     tauri_build::try_build(
         tauri_build::Attributes::new()
             .windows_attributes(

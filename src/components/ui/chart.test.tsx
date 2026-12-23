@@ -10,17 +10,9 @@ import {
 } from "./chart";
 
 beforeEach(() => {
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
-    width: 320,
-    height: 200,
-    top: 0,
-    left: 0,
-    bottom: 200,
-    right: 320,
-    x: 0,
-    y: 0,
-    toJSON: () => ({}),
-  });
+  // jsdom has no layout. ResponsiveContainer measures its content box via client dimensions.
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(320);
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(200);
 });
 afterEach(() => {
   cleanup();
